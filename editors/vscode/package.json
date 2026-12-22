@@ -1,0 +1,86 @@
+{
+  "name": "noxlang",
+  "displayName": "NoxLang",
+  "description": "Syntax highlighting, live diagnostics, completions, Go to Definition (LSP), and step-debugging (DAP) for NoxLang (.noxl).",
+  "version": "0.2.0",
+  "publisher": "noxiouse",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:noxl",
+    "onDebug:noxlang"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "noxl",
+        "aliases": [
+          "NoxLang",
+          "noxl"
+        ],
+        "extensions": [
+          ".noxl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "noxl",
+        "scopeName": "source.noxl",
+        "path": "./syntaxes/noxl.tmLanguage.json"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "noxlang",
+        "label": "NoxLang Debugger",
+        "languages": [
+          "noxl"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "Absolute path to the `.noxl` script to debug.",
+                "default": "${file}"
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "description": "Automatically stop on the first executable line.",
+                "default": false
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "noxlang",
+            "request": "launch",
+            "name": "Debug NoxLang File",
+            "program": "${file}"
+          }
+        ]
+      }
+    ],
+    "configuration": {
+      "title": "NoxLang",
+      "properties": {
+        "noxlang.executablePath": {
+          "type": "string",
+          "default": "noxlang",
+          "description": "Path to the `noxlang` CLI executable used to run `noxlang lsp`."
+        }
+      }
+    }
+  }
+}

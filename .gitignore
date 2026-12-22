@@ -1,0 +1,37 @@
+# Build directories & vendored dependencies
+build/
+build-*/
+out/
+cmake-build-*/
+vendors/
+
+# IDE & Editor files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+editors/vscode/noxlang_path.txt
+
+# Compiled binaries, caches & packages
+*.exe
+*.dll
+*.lib
+*.a
+*.obj
+*.o
+*.pdb
+*.noxc
+*.vsix
+compile_commands.json
+
+# C# benchmark build artifacts
+benchmarks/csharp/bin/
+benchmarks/csharp/obj/
+
+# OS & temporary files
+.DS_Store
+Thumbs.db
+*.tmp

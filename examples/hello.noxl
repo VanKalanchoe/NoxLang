@@ -1,0 +1,19 @@
+// Minimal runnable NoxLang v0.1 example
+
+func greet(name: string) -> string 
+{
+    "Hello, " + name + "!"
+}
+
+func main() 
+{
+    let message = greet("Noxiouse")
+    print(message)
+
+    var counter = 0
+    while counter < 3 {
+        counter += 1
+        let parity = if counter % 2 == 0 { "even" } else { "odd" }
+        print("step " + str(counter) + " is " + parity)
+    }
+}

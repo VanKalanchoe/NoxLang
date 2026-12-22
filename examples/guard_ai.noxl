@@ -1,0 +1,35 @@
+// Showcase of NoxLang v0.1 game scripting syntax
+// Combines Verse safety/concurrency, GDScript engine sugar, and C# value types.
+
+struct Vec3 {
+    x: float
+    y: float
+    z: float
+}
+
+component GuardAI {
+    @export var patrol_speed: float = 4.5
+    @export var alert_radius: float = 12.0
+
+    signal on_spotted_player(target: Entity)
+    signal on_damaged(amount: float)
+
+    var health: float = 100.0
+
+    /* Verse-style failable function: succeeds with an Entity or cleanly fails (no null!) */
+    func find_visible_player() <decides> -> Entity {
+        let player = World.nearest_player(self.pos)?
+        player.distance_to(self.pos) <= alert_radius
+        player
+    }
+
+    /* Verse-style coroutine: pauses across frames seamlessly */
+    func behavior_loop() <suspends> {
+        loop {
+            race {
+                patrol_route(patrol_speed)
+                await on_damaged
+            }
+        }
+    }
+}

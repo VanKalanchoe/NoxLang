@@ -1,0 +1,60 @@
+// Step 5 Showcase: Verse-style `<suspends>`, `race`, `sync`, `spawn`, `sleep`,
+// and GDScript-style first-class `signal`s + `@export` fields.
+
+component Guard {
+    @export var name: string = "Sentinel"
+    @export var patrol_interval: float = 0.5
+    var steps_taken: int = 0
+
+    signal on_alert(reason: string)
+
+    func patrol() <suspends> {
+        loop {
+            sleep(self.patrol_interval)
+            self.steps_taken += 1
+            print(self.name + " patrolling step", self.steps_taken)
+        }
+    }
+
+    func wait_for_alert() <suspends> {
+        let reason = await self.on_alert
+        print(self.name + " ALERT:", reason)
+    }
+
+    func run_ai() <suspends> {
+        print(self.name + " starting patrol...")
+        // Structured concurrency: patrol() runs forever UNTIL on_alert fires!
+        // When wait_for_alert() finishes, `race` automatically cancels patrol().
+        race {
+            self.patrol()
+            self.wait_for_alert()
+        }
+        print(self.name + " switched to combat mode after", self.steps_taken, "patrol steps!")
+    }
+}
+
+func trigger_alarm(guard: Guard) <suspends> {
+    sleep(1.25)
+    guard.on_alert.emit("Footsteps detected in corridor!")
+}
+
+func warm_up_task(label: string, delay: float) <suspends> {
+    sleep(delay)
+    print("Finished:", label)
+}
+
+func main() <suspends> {
+    // 1. `sync` waits for BOTH concurrent tasks to finish before moving on
+    print("--- Sync Phase ---")
+    sync {
+        warm_up_task("Load NavMesh", 0.3)
+        warm_up_task("Spawn Enemies", 0.6)
+    }
+    print("All systems ready!")
+
+    // 2. `spawn` + `race` + `signal`
+    print("--- Race Phase ---")
+    let guard = Guard("Sentinel-01")
+    spawn trigger_alarm(guard)
+    guard.run_ai()
+}

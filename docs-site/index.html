@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NoxLang Documentation — v0.2</title>
+    <link rel="stylesheet" href="assets/style.css">
+</head>
+<body class="wy-body-for-nav">
+
+    <div class="wy-grid-for-nav">
+        <nav class="wy-nav-side" aria-label="Navigation menu">
+            <div class="wy-side-scroll">
+                <div class="wy-side-nav-search">
+                    <a href="#index" class="brand-link">
+                        <span class="brand-logo">Nx</span>
+                        <span>NoxLang Docs</span>
+                    </a>
+                    <div class="version-badge">
+                        <span>v0.2.0 — C++23 VM &amp; Native</span>
+                    </div>
+                    <div class="search-box-wrap">
+                        <input type="text" id="global-search-input" placeholder="Search syntax, VM, LSP, API..." aria-label="Search docs">
+                    </div>
+                </div>
+
+                <div class="wy-menu wy-menu-vertical" id="rtd-menu" role="navigation">
+                    <p class="wy-menu-caption">Overview</p>
+                    <ul class="nav-list">
+                        <li class="nav-item active"><a href="#index"><span>Welcome to NoxLang</span><span class="nav-badge">Home</span></a></li>
+                        <li class="nav-item"><a href="#getting-started"><span>Getting Started &amp; VS Code</span><span class="nav-badge">Setup</span></a></li>
+                        <li class="nav-item"><a href="#verse-design"><span>Verse Tradeoffs &amp; v0.3 Roadmap</span><span class="nav-badge">Design</span></a></li>
+                    </ul>
+
+                    <p class="wy-menu-caption">Language Guide</p>
+                    <ul class="nav-list">
+                        <li class="nav-item"><a href="#basics"><span>Variables, Types &amp; Control Flow</span><span class="nav-badge">Core</span></a></li>
+                        <li class="nav-item"><a href="#types-and-data"><span>Structs, Classes, Interfaces &amp; Enums</span><span class="nav-badge">Types</span></a></li>
+                        <li class="nav-item"><a href="#collections"><span>Lists, Maps &amp; Multi-File Imports</span><span class="nav-badge">v0.2</span></a></li>
+                    </ul>
+
+                    <p class="wy-menu-caption">Verse Safety &amp; Concurrency</p>
+                    <ul class="nav-list">
+                        <li class="nav-item"><a href="#failure-handling"><span>Failable Expressions (&lt;decides&gt;)</span><span class="nav-badge">Safety</span></a></li>
+                        <li class="nav-item"><a href="#concurrency-and-signals"><span>Coroutines, race/sync &amp; Signals</span><span class="nav-badge">Async</span></a></li>
+                    </ul>
+
+                    <p class="wy-menu-caption">Runtime, Embedding &amp; Internals</p>
+                    <ul class="nav-list">
+                        <li class="nav-item"><a href="#stdlib-and-cli"><span>Stdlib, CLI &amp; Tooling</span><span class="nav-badge">Tools</span></a></li>
+                        <li class="nav-item"><a href="#benchmarks"><span>Benchmarks &amp; Honest Caveats</span><span class="nav-badge">Perf</span></a></li>
+                        <li class="nav-item"><a href="#embedding-cpp"><span>Embedding libnox in C++23</span><span class="nav-badge">C++ API</span></a></li>
+                        <li class="nav-item"><a href="#architecture"><span>Compiler, VM, GC &amp; Native Backend</span><span class="nav-badge">Internals</span></a></li>
+                    </ul>
+                </div>
+
+                <div class="rst-versions" role="note" aria-label="versions">
+                    <span class="rst-current-version">
+                        <span class="v-label">v: 0.2.0</span> (.noxl)
+                    </span>
+                    <span style="font-size:0.75rem; color:#888;">NoxLang</span>
+                </div>
+            </div>
+        </nav>
+
+        <section class="wy-nav-content-wrap">
+            <div class="wy-nav-content">
+                <div class="wy-breadcrumbs" role="navigation">
+                    <div class="breadcrumb-trail" id="breadcrumb-trail">
+                        <a href="#index">NoxLang Docs</a> &raquo; <span>Overview</span> &raquo; <span>Welcome to NoxLang</span>
+                    </div>
+                    <div class="top-actions">
+                        <a href="#getting-started" class="btn-top">🚀 Quickstart</a>
+                        <a href="#benchmarks" class="btn-top">📊 Benchmarks</a>
+                        <a href="#verse-design" class="btn-top">🧭 Verse Audit</a>
+                        <button class="btn-top" id="theme-toggle-btn">&#9728; Light Mode</button>
+                    </div>
+                </div>
+
+                <article role="main" class="rst-content" id="doc-content-body">
+                    <noscript>
+                        <h1>NoxLang Documentation</h1>
+                        <p>Enable JavaScript to browse the interactive local documentation, or build with Sphinx via <code>docs-site/conf.py</code>.</p>
+                    </noscript>
+                </article>
+            </div>
+        </section>
+    </div>
+
+    <script src="assets/docs-pages.js"></script>
+    <script src="assets/app.js"></script>
+</body>
+</html>

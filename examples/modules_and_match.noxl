@@ -1,0 +1,42 @@
+// Milestone A Showcase: multi-file `import`, Lists (`[T]`), `for..in`, `enum`, and `match`!
+import "math_utils"
+
+enum AIState {
+    Idle
+    Patrol
+    Chase
+    Attack
+}
+
+func state_speed(s: AIState) -> float {
+    match s {
+        AIState::Idle => 0.0
+        AIState::Patrol => 3.5
+        AIState::Chase => 7.5
+        AIState::Attack => 1.5
+    }
+}
+
+func main() {
+    // Multi-file imported struct & function
+    let pos = Vec2(3.0, 4.0)
+    print("Vec2 length_sq:", pos.length_sq())
+
+    // Lists, push, indexing, and for..in over range & list
+    var scores: [int] = [10, 20, 30]
+    scores.push(40)
+    scores[0] = 15
+    print("scores:", scores, "count:", scores.len(), "sum:", sum_ints(scores))
+
+    var range_sum = 0
+    for i in 1..6 {
+        range_sum += i
+    }
+    print("sum(1..6):", range_sum)
+
+    // Enum & exhaustive match expression
+    let states = [AIState::Idle, AIState::Patrol, AIState::Chase, AIState::Attack]
+    for st in states {
+        print(st, "-> speed:", state_speed(st))
+    }
+}

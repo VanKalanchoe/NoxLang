@@ -1,0 +1,73 @@
+// Step 3 Showcase: Static types, `struct` (value) vs `component` (reference),
+// GDScript-style `@export` & `signal`, and Verse-style `<decides>` / `?` / `if let`.
+
+struct Vec3 {
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+
+    func add(other: Vec3) -> Vec3 {
+        Vec3(self.x + other.x, self.y + other.y, self.z + other.z)
+    }
+
+    func length_sq() -> float {
+        self.x * self.x + self.y * self.y + self.z * self.z
+    }
+}
+
+component Hero {
+    @export var name: string = "Nox"
+    @export var health: float = 100.0
+    @export var mana: float = 50.0
+    let max_health: float = 100.0
+
+    signal on_damaged(amount: float)
+
+    func take_damage(amount: float) {
+        self.health = max(0.0, self.health - amount)
+    }
+
+    // Verse-inspired failable method: succeeds with remaining mana, or fails cleanly!
+    func try_cast(mana_cost: float) <decides> -> float {
+        (self.mana >= mana_cost)?
+        self.mana -= mana_cost
+        self.mana
+    }
+}
+
+// Verse-inspired failable free function (no division-by-zero crashes or nulls!)
+func safe_div(a: float, b: float) <decides> -> float {
+    (b != 0.0)?
+    a / b
+}
+
+func main() {
+    // 1. Value semantics for `struct`: modifying `moved` does NOT alter `origin`
+    let origin = Vec3(1.0, 2.0, 3.0)
+    var moved = origin
+    moved.x += 9.0
+    print("origin:", origin, "length_sq:", origin.length_sq())
+    print("moved: ", moved, "sum:", origin.add(Vec3(0.0, 3.0, 0.0)))
+
+    // 2. Reference semantics for `component`: `alias` shares the same Hero instance
+    let hero = Hero("Aria")
+    let alias = hero
+    alias.take_damage(25.0)
+    print("hero after damage:", hero)
+
+    // 3. Verse-style safe failure handling with `<decides>` and `if let`
+    if let rem = hero.try_cast(30.0) {
+        print("Cast fireball! Remaining mana:", rem)
+    } else {
+        print("Not enough mana for fireball!")
+    }
+
+    if let rem = hero.try_cast(40.0) {
+        print("Cast ultimate! Remaining mana:", rem)
+    } else {
+        print("Not enough mana for ultimate! Current mana:", hero.mana)
+    }
+
+    let ratio = if let q = safe_div(10.0, 0.0) { q } else { -1.0 }
+    print("safe_div(10, 0) fallback:", ratio)
+}

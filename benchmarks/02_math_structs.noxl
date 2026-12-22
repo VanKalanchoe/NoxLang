@@ -1,0 +1,54 @@
+// Benchmark 02: Value Structs & Math Stdlib (Vec2 physics integration loop, in-process)
+
+struct Vec2 {
+    var x: float = 0.0
+    var y: float = 0.0
+
+    func length() -> float {
+        sqrt(self.x * self.x + self.y * self.y)
+    }
+}
+
+func step_vec(pos: Vec2, vel: Vec2, dt: float) -> Vec2 {
+    let nx = clamp(pos.x + vel.x * dt, -1000.0, 1000.0)
+    let ny = clamp(pos.y + vel.y * dt, -1000.0, 1000.0)
+    Vec2(lerp(pos.x, nx, 0.5), lerp(pos.y, ny, 0.5))
+}
+
+func run_bench(start_x: float) -> float {
+    var p = Vec2(start_x, 2.0)
+    var v = Vec2(3.5, -2.25)
+    var total: float = 0.0
+    var i: int = 0
+    while i < 200000 {
+        p = step_vec(p, v, 0.016)
+        total = total + p.length()
+        if p.x > 50.0 {
+            v = Vec2(-v.x, v.y)
+        }
+        if p.y < -50.0 {
+            v = Vec2(v.x, -v.y)
+        }
+        i = i + 1
+    }
+    floor(total / 1000.0)
+}
+
+func main() {
+    let warmup = run_bench(1.0)
+    var best_ms: float = 999999999.0
+    var acc: float = 0.0
+    var r: int = 0
+    while r < 5 {
+        let t0 = clock_ms()
+        let sx = 1.0 + t0 * 1e-24
+        let res = run_bench(sx)
+        let dt = clock_ms() - t0
+        acc = acc + res
+        if dt < best_ms { best_ms = dt }
+        r = r + 1
+    }
+    let avg = floor((acc + warmup - warmup) / 5.0)
+    print("RESULT: math_structs = {avg}")
+    print("TIME_MS: {best_ms}")
+}

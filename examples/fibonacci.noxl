@@ -1,0 +1,18 @@
+// Recursive Fibonacci + expression-oriented `if` in NoxLang
+
+func fib(n: int) -> int {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+func main() {
+    print("First 10 Fibonacci numbers:")
+    var i = 0
+    while i < 10 {
+        print("fib(" + str(i) + ") =", fib(i))
+        i += 1
+    }
+}

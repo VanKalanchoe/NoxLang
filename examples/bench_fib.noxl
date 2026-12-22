@@ -1,0 +1,15 @@
+// Benchmark: recursive Fibonacci — compare Bytecode VM vs. Native C++23 (-O2)!
+// Run: `noxlang bench examples/bench_fib.noxl`
+
+func fib(n: int) -> int {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+func main() {
+    let result = fib(28)
+    print("fib(28) = {result}")
+}

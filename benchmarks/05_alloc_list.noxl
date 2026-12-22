@@ -1,0 +1,46 @@
+// Benchmark 05: Allocation & GC Throughput — short-lived class objects & dynamic lists (in-process)
+
+class Packet {
+    var id: int = 0
+    var payload: int = 0
+}
+
+func process_batch(batch_id: int) -> int {
+    var items: [Packet] = []
+    var i: int = 0
+    while i < 100 {
+        items.push(Packet(batch_id * 100 + i, i * 3))
+        i = i + 1
+    }
+    var sum: int = 0
+    for item in items {
+        sum = sum + item.payload
+    }
+    sum
+}
+
+func run_bench() -> int {
+    var total: int = 0
+    var b: int = 0
+    while b < 500 {
+        total = total + process_batch(b)
+        b = b + 1
+    }
+    total
+}
+
+func main() {
+    let warmup = run_bench()
+    var best_ms: float = 999999999.0
+    var res: int = warmup
+    var r: int = 0
+    while r < 5 {
+        let t0 = clock_ms()
+        res = run_bench()
+        let dt = clock_ms() - t0
+        if dt < best_ms { best_ms = dt }
+        r = r + 1
+    }
+    print("RESULT: alloc_list = {res}")
+    print("TIME_MS: {best_ms}")
+}

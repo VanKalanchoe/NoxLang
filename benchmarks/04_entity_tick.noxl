@@ -1,0 +1,60 @@
+// Benchmark 04: Gameplay Entity Tick — 2,000 component entities ticked across 20 frames (in-process)
+
+interface Damageable {
+    func tick_damage(dmg: float)
+    func get_health() -> float
+}
+
+component Enemy : Damageable {
+    var hp: float = 100.0
+    var armor: float = 0.2
+
+    func tick_damage(dmg: float) {
+        let reduced = dmg * (1.0 - self.armor)
+        self.hp = clamp(self.hp - reduced, 0.0, 100.0)
+    }
+
+    func get_health() -> float {
+        self.hp
+    }
+}
+
+func apply_frame_tick(target: Damageable, dmg: float) -> float {
+    target.tick_damage(dmg)
+    target.get_health()
+}
+
+func run_bench() -> float {
+    var enemies: [Enemy] = []
+    var i: int = 0
+    while i < 2000 {
+        enemies.push(Enemy(100.0, 0.25))
+        i = i + 1
+    }
+
+    var total_hp: float = 0.0
+    var frame: int = 0
+    while frame < 20 {
+        for e in enemies {
+            total_hp = total_hp + apply_frame_tick(e, 1.5)
+        }
+        frame = frame + 1
+    }
+    floor(total_hp / 1000.0)
+}
+
+func main() {
+    let warmup = run_bench()
+    var best_ms: float = 999999999.0
+    var res: float = warmup
+    var r: int = 0
+    while r < 5 {
+        let t0 = clock_ms()
+        res = run_bench()
+        let dt = clock_ms() - t0
+        if dt < best_ms { best_ms = dt }
+        r = r + 1
+    }
+    print("RESULT: entity_tick = {res}")
+    print("TIME_MS: {best_ms}")
+}

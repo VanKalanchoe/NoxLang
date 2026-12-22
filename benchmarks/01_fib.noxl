@@ -1,0 +1,30 @@
+// Benchmark 01: Recursive Fibonacci — pure in-process timing (1 warmup + best of 5)
+
+func fib(n: int) -> int {
+    if n <= 1 {
+        n
+    } else {
+        fib(n - 1) + fib(n - 2)
+    }
+}
+
+func run_bench() -> int {
+    fib(30)
+}
+
+func main() {
+    let warmup = fib(if clock_ms() < 0.0 { 29 } else { 30 })
+    var best_ms: float = 999999999.0
+    var res: int = warmup
+    var r: int = 0
+    while r < 5 {
+        let t0 = clock_ms()
+        let n: int = if t0 < 0.0 { 29 } else { 30 }
+        res = fib(n)
+        let dt = clock_ms() - t0
+        if dt < best_ms { best_ms = dt }
+        r = r + 1
+    }
+    print("RESULT: fib(30) = {res}")
+    print("TIME_MS: {best_ms}")
+}

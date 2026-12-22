@@ -1,0 +1,47 @@
+// Benchmark 03: Maps + Verse `<decides>` Failable Lookups (in-process timing)
+
+func lookup_bonus(scores: Map<string, int>, key: string) <decides> -> int {
+    let v = scores.get(key)?
+    (v > 10)?
+    v * 2
+}
+
+func run_bench() -> int {
+    var scores: Map<string, int> = map { "k0" => 0 }
+    var keys: [string] = []
+    var i: int = 0
+    while i < 200 {
+        let k = "k{i}"
+        scores[k] = i
+        keys.push(k)
+        i = i + 1
+    }
+
+    var acc: int = 0
+    var round: int = 0
+    while round < 100 {
+        for k in keys {
+            if let bonus = lookup_bonus(scores, k) {
+                acc = acc + bonus
+            }
+        }
+        round = round + 1
+    }
+    acc
+}
+
+func main() {
+    let warmup = run_bench()
+    var best_ms: float = 999999999.0
+    var res: int = warmup
+    var r: int = 0
+    while r < 5 {
+        let t0 = clock_ms()
+        res = run_bench()
+        let dt = clock_ms() - t0
+        if dt < best_ms { best_ms = dt }
+        r = r + 1
+    }
+    print("RESULT: maps_decides = {res}")
+    print("TIME_MS: {best_ms}")
+}

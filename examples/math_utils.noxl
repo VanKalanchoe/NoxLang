@@ -1,0 +1,18 @@
+// Reusable math helper module imported by other `.noxl` files!
+
+struct Vec2 {
+    x: float = 0.0
+    y: float = 0.0
+
+    func length_sq() -> float {
+        self.x * self.x + self.y * self.y
+    }
+}
+
+func sum_ints(values: [int]) -> int {
+    var total = 0
+    for v in values {
+        total += v
+    }
+    total
+}
