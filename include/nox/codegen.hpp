@@ -20,9 +20,12 @@ namespace nox {
 ///  - `if let`            -> C++ `if (auto x = ...)`
 class CppCodegen {
 public:
+    /// When `source` is provided, emits `#line <n> "<file.noxl>"` directives so native
+    /// debuggers (Visual Studio, Rider, RAD Debugger, GDB, LLDB) map directly to `.noxl` lines.
     [[nodiscard]] std::expected<std::string, std::string> generate(
         const Program& program,
-        DiagnosticEngine& diagnostics
+        DiagnosticEngine& diagnostics,
+        const SourceFile* source = nullptr
     );
 };
 

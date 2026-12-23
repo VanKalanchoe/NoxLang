@@ -165,11 +165,25 @@ VM::StepOutcome VM::step_fiber_impl(Fiber& fiber, std::size_t target_frame_depth
                         .name = cf.function->local_names[li],
                         .value = lv.to_string(),
                         .type = std::string(lv.type_name()),
+                        .raw = lv,
                     });
                 }
             }
             st.frames.push_back(std::move(dfi));
         }
+        st.globals.reserve(globals_.size());
+        for (const auto& [gname, gval] : globals_) {
+            if (gval.is_void()) continue;
+            st.globals.push_back(DebugVariable{
+                .name = gname,
+                .value = gval.to_string(),
+                .type = std::string(gval.type_name()),
+                .raw = gval,
+            });
+        }
+        std::sort(st.globals.begin(), st.globals.end(), [](const DebugVariable& a, const DebugVariable& b) {
+            return a.name < b.name;
+        });
 
         const bool keep_going = debug_hook_(st);
         restore_workspace();

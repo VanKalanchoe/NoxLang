@@ -2,14 +2,16 @@
 
 #include <iostream>
 #include <string>
-#include <unordered_set>
+
+#include "nox/debug_session.hpp"
 
 namespace nox {
 
 /// Debug Adapter Protocol (DAP) server for NoxLang (`noxlang dap`).
-/// Runs over stdio using standard `Content-Length` JSON framing so VS Code
-/// (and any DAP client) can set breakpoints, step line-by-line, inspect
-/// call stacks, and view live local variables in `.noxl` scripts.
+/// Built on top of the transport-agnostic `nox::DebugSession` C++ API.
+/// Supports breakpoints, conditional breakpoints, Step Over/In/Out, Pause,
+/// call stack frames, Locals + Globals scopes, expandable structs/classes/lists/maps,
+/// and Watch / Debug Console `evaluate` expressions.
 class DapServer {
 public:
     DapServer(std::istream& in = std::cin, std::ostream& out = std::cout);
@@ -18,12 +20,6 @@ public:
     int run();
 
 private:
-    enum class RunMode {
-        Continue,
-        StepIn,
-        StepOver,
-    };
-
     bool read_message(std::string& body_out);
     void send_message(const std::string& json_body);
     void send_response(int request_seq, const std::string& command, bool success, const std::string& body_json = "{}");
@@ -37,9 +33,7 @@ private:
     int next_seq_ = 1;
     std::string program_path_;
     bool stop_on_entry_ = false;
-    std::unordered_set<std::size_t> breakpoints_;
-    RunMode mode_ = RunMode::Continue;
-    std::size_t step_target_depth_ = 0;
+    DebugSession session_;
     bool terminated_ = false;
     bool disconnected_ = false;
 };

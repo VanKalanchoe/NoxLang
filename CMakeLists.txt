@@ -47,6 +47,7 @@ add_library(nox STATIC
     src/vm/vm_exec.cpp
     src/native/cpp_codegen.cpp
     src/lsp/lsp_server.cpp
+    src/dap/debug_session.cpp
     src/dap/dap_server.cpp
 )
 add_library(nox::nox ALIAS nox)
@@ -108,6 +109,7 @@ if(NOX_BUILD_TESTS)
         tests/tier2_tests.cpp
         tests/tier3_tests.cpp
         tests/group_c_tests.cpp
+        tests/tooling_debug_tests.cpp
     )
     target_link_libraries(nox_tests PRIVATE nox::nox Catch2::Catch2WithMain)
     target_compile_definitions(nox_tests PRIVATE NOX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

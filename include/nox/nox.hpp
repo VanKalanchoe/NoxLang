@@ -8,6 +8,7 @@
 #include "nox/codegen.hpp"
 #include "nox/compiler.hpp"
 #include "nox/dap.hpp"
+#include "nox/debug_session.hpp"
 #include "nox/eval.hpp"
 #include "nox/formatter.hpp"
 #include "nox/gc.hpp"

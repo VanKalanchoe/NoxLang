@@ -41,7 +41,16 @@ std::string escape_cpp_string(std::string_view s) {
 
 class Emitter {
 public:
-    explicit Emitter(DiagnosticEngine& diag) : diag_(diag) {}
+    explicit Emitter(DiagnosticEngine& diag, const SourceFile* source = nullptr)
+        : diag_(diag), source_(source) {}
+
+    void emit_line_directive(SourceSpan span) {
+        if (!source_ || (span.start == 0 && span.length == 0)) return;
+        const std::size_t line = source_->locate(span.start).line;
+        if (line == 0 || line == last_emitted_line_) return;
+        last_emitted_line_ = line;
+        out_ += std::format("#line {} {}\n", line, escape_cpp_string(source_->name()));
+    }
 
     std::expected<std::string, std::string> emit(const Program& program) {
         // Pass 1: Collect type kinds (struct vs class/component) and enum names
@@ -153,6 +162,7 @@ public:
         for (const auto& stmt : program.statements) {
             if (const auto* fd = std::get_if<FuncDeclStmt>(&stmt->node)) {
                 if (!fd->type_params.empty()) continue;
+                emit_line_directive(stmt->span);
                 out_ += "static ";
                 emit_func_def(*fd, false, false, 0);
                 out_ += "\n";
@@ -1908,6 +1918,7 @@ inline auto join_tasks(int mode, std::vector<Task<void>> tasks, BranchScope* sco
             emit_stmt(*stmt, depth + 1);
         }
         if (fd.body.tail_expr) {
+            emit_line_directive(fd.body.tail_expr->span);
             const bool is_void_fn = !fd.return_type || fd.return_type->name == "void";
             if (is_void_fn && !in_decides_) {
                 out_ += indent(depth + 1) + emit_expr(*fd.body.tail_expr) + ";\n";
@@ -1952,6 +1963,13 @@ inline auto join_tasks(int mode, std::vector<Task<void>> tasks, BranchScope* sco
     }
 
     void emit_stmt(const Stmt& stmt, int depth) {
+        if (!std::holds_alternative<ImportStmt>(stmt.node) &&
+            !std::holds_alternative<InterfaceDeclStmt>(stmt.node) &&
+            !std::holds_alternative<EnumDeclStmt>(stmt.node) &&
+            !std::holds_alternative<FuncDeclStmt>(stmt.node) &&
+            !std::holds_alternative<TypeDeclStmt>(stmt.node)) {
+            emit_line_directive(stmt.span);
+        }
         std::visit(
             Overloaded{
                 [&](const ImportStmt&) {},
@@ -2513,6 +2531,8 @@ inline auto join_tasks(int mode, std::vector<Task<void>> tasks, BranchScope* sco
     }
 
     DiagnosticEngine& diag_;
+    const SourceFile* source_ = nullptr;
+    std::size_t last_emitted_line_ = 0;
     std::string out_;
     std::unordered_set<std::string> struct_types_;
     std::unordered_set<std::string> class_types_;
@@ -2534,9 +2554,10 @@ inline auto join_tasks(int mode, std::vector<Task<void>> tasks, BranchScope* sco
 
 std::expected<std::string, std::string> CppCodegen::generate(
     const Program& program,
-    DiagnosticEngine& diagnostics
+    DiagnosticEngine& diagnostics,
+    const SourceFile* source
 ) {
-    Emitter emitter(diagnostics);
+    Emitter emitter(diagnostics, source);
     return emitter.emit(program);
 }
 

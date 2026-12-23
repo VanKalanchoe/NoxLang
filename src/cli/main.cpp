@@ -30,7 +30,7 @@ void print_help() {
         << "Usage:\n"
         << "  noxlang run <file.noxl|file.noxc>    Run a .noxl script or precompiled .noxc bytecode cache\n"
         << "  noxlang compile-bc <file> [-o out]   Precompile a .noxl script into a binary .noxc bytecode cache\n"
-        << "  noxlang build <file.noxl> [-o out]   Compile to a fast standalone native executable (C++23 -O2)\n"
+        << "  noxlang build <file.noxl> [--debug] [-o out]  Compile to a native executable (C++23 -O3, or -g with --debug)\n"
         << "  noxlang bench <file.noxl>            Benchmark Bytecode VM vs. Native -O2 binary\n"
         << "  noxlang new <project_name>           Scaffold a new NoxLang project (noxlang.toml)\n"
         << "  noxlang test [dir]                   Discover and run *_test.noxl scripts\n"
@@ -172,7 +172,7 @@ int emit_cpp_file(const std::string& path) {
     }
 
     nox::CppCodegen codegen;
-    auto cpp = codegen.generate(loaded->program, diag);
+    auto cpp = codegen.generate(loaded->program, diag, &loaded->entry_source());
     if (!cpp) {
         std::cerr << diag.format_all(loaded->entry_source());
         return 1;
@@ -182,7 +182,7 @@ int emit_cpp_file(const std::string& path) {
     return 0;
 }
 
-int build_native_file(const std::string& path, const std::string& output_path) {
+int build_native_file(const std::string& path, const std::string& output_path, bool debug_symbols = false) {
     nox::DiagnosticEngine diag;
     nox::ModuleLoader loader;
     auto loaded = loader.load(path, diag);
@@ -198,7 +198,7 @@ int build_native_file(const std::string& path, const std::string& output_path) {
     }
 
     nox::CppCodegen codegen;
-    auto cpp = codegen.generate(loaded->program, diag);
+    auto cpp = codegen.generate(loaded->program, diag, &loaded->entry_source());
     if (!cpp) {
         std::cerr << diag.format_all(loaded->entry_source());
         return 1;
@@ -224,9 +224,10 @@ int build_native_file(const std::string& path, const std::string& output_path) {
         f << *cpp;
     }
 
+    const std::string flags = debug_symbols ? "-std=c++23 -g -O0" : "-std=c++23 -O3 -fno-math-errno -march=native";
     const std::string cmd = std::format(
-        "g++ -std=c++23 -O3 -fno-math-errno -march=native \"{}\" -o \"{}\"",
-        tmp_cpp.string(), out_exe.string()
+        "g++ {} \"{}\" -o \"{}\"",
+        flags, tmp_cpp.string(), out_exe.string()
     );
     const int rc = std::system(cmd.c_str());
     if (rc != 0) {
@@ -638,11 +639,20 @@ int main(int argc, char* argv[]) {
             std::cerr << "error: expected a `.noxl` file path after `build`\n";
             return 1;
         }
+        std::string src_path;
         std::string out_path;
-        if (argc >= 5 && std::string_view(argv[3]) == "-o") {
-            out_path = argv[4];
+        bool debug_symbols = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--debug" || arg == "-g") debug_symbols = true;
+            else if (arg == "-o" && i + 1 < argc) out_path = argv[++i];
+            else if (src_path.empty()) src_path = std::string(arg);
         }
-        return build_native_file(argv[2], out_path);
+        if (src_path.empty()) {
+            std::cerr << "error: expected a `.noxl` file path after `build`\n";
+            return 1;
+        }
+        return build_native_file(src_path, out_path, debug_symbols);
     }
     if (cmd == "emit-cpp") {
         if (argc < 3) {

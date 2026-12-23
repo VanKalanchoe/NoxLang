@@ -280,10 +280,11 @@ struct AnalyzedDoc {
     std::unique_ptr<SourceFile> main_source;
     Program merged_program;
     std::vector<SymbolEntry> symbols;
+    std::vector<std::pair<std::string, std::string>> imported_files; // (uri, text)
     DiagnosticEngine diag;
 };
 
-AnalyzedDoc analyze_document(const std::string& uri, const std::string& text) {
+AnalyzedDoc analyze_document(const std::string& uri, const std::string& text, bool run_typecheck = true) {
     AnalyzedDoc doc;
     doc.main_source = std::make_unique<SourceFile>(uri, text);
 
@@ -306,6 +307,7 @@ AnalyzedDoc analyze_document(const std::string& uri, const std::string& text) {
                 ModuleLoader loader;
                 if (auto loaded = loader.load(dep, dep_diag)) {
                     const std::string dep_uri = path_to_uri(std::filesystem::weakly_canonical(dep));
+                    doc.imported_files.emplace_back(dep_uri, loaded->entry_source().content());
                     collect_symbols_from_program(loaded->program, loaded->entry_source(), dep_uri, doc.symbols);
                     for (auto& dep_stmt : loaded->program.statements) {
                         doc.merged_program.statements.push_back(std::move(dep_stmt));
@@ -321,12 +323,89 @@ AnalyzedDoc analyze_document(const std::string& uri, const std::string& text) {
         }
     }
 
-    if (!doc.diag.has_errors()) {
+    if (run_typecheck && !doc.diag.has_errors()) {
         TypeChecker checker;
         (void)checker.check(doc.merged_program, doc.diag);
     }
 
     return doc;
+}
+
+std::string type_expr_base_name(const TypeExpr& te) {
+    if (te.is_list) return "List";
+    if (te.is_map) return "Map";
+    if (te.name == "Weak" || te.name.starts_with("Weak<")) return "Weak";
+    return te.name;
+}
+
+std::string infer_expr_type_name(const Expr& expr, const std::unordered_map<std::string, std::string>& env) {
+    if (std::holds_alternative<StringLiteralExpr>(expr.node) ||
+        std::holds_alternative<InterpolatedStringExpr>(expr.node)) {
+        return "string";
+    }
+    if (std::holds_alternative<IntLiteralExpr>(expr.node)) return "int";
+    if (std::holds_alternative<FloatLiteralExpr>(expr.node)) return "float";
+    if (std::holds_alternative<BoolLiteralExpr>(expr.node)) return "bool";
+    if (std::holds_alternative<ListLiteralExpr>(expr.node)) return "List";
+    if (std::holds_alternative<MapLiteralExpr>(expr.node)) return "Map";
+    if (const auto* id = std::get_if<IdentifierExpr>(&expr.node)) {
+        if (auto it = env.find(id->name); it != env.end()) return it->second;
+    }
+    if (const auto* call = std::get_if<CallExpr>(&expr.node)) {
+        if (const auto* cid = std::get_if<IdentifierExpr>(&call->callee->node)) {
+            if (cid->name == "weak" || cid->name == "Weak") return "Weak";
+            return cid->name; // Struct/class constructor `Hero(...)` or `Vec2(...)`
+        }
+    }
+    return {};
+}
+
+void collect_block_var_types(const BlockExpr& blk, std::unordered_map<std::string, std::string>& env) {
+    for (const auto& s : blk.statements) {
+        if (const auto* v = std::get_if<VarDeclStmt>(&s->node)) {
+            if (v->type) {
+                env[v->name] = type_expr_base_name(*v->type);
+            } else if (v->initializer) {
+                if (std::string t = infer_expr_type_name(*v->initializer, env); !t.empty()) {
+                    env[v->name] = std::move(t);
+                }
+            }
+        } else if (const auto* es = std::get_if<ExprStmt>(&s->node)) {
+            if (const auto* inner = std::get_if<BlockExpr>(&es->expr->node)) {
+                collect_block_var_types(*inner, env);
+            }
+        }
+    }
+}
+
+std::string sanitize_incomplete_dot_line(const std::string& text, std::size_t zero_line) {
+    std::string out;
+    out.reserve(text.size());
+    std::size_t cur_line = 0;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const std::size_t line_start = i;
+        while (i < text.size() && text[i] != '\n') ++i;
+        std::string_view line(text.data() + line_start, i - line_start);
+        std::string_view trimmed = line;
+        while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t' || trimmed.back() == '\r')) {
+            trimmed.remove_suffix(1);
+        }
+        const bool incomplete_member = trimmed.ends_with(".") || trimmed.ends_with("::");
+        if (cur_line == zero_line || incomplete_member) {
+            // Comment out incomplete member-access lines so the enclosing function parses cleanly!
+            out += "// ";
+            out.append(line);
+        } else {
+            out.append(line);
+        }
+        if (i < text.size() && text[i] == '\n') {
+            out.push_back('\n');
+            ++i;
+        }
+        ++cur_line;
+    }
+    return out;
 }
 
 } // namespace
@@ -487,12 +566,190 @@ std::string LspServer::build_definition_json(const std::string& uri, std::size_t
     return "null";
 }
 
-std::string LspServer::build_completions_json(const std::string& uri) {
+std::string LspServer::build_completions_json(
+    const std::string& uri,
+    std::optional<std::size_t> line,
+    std::optional<std::size_t> character
+) {
     struct Item {
         std::string label;
         int kind;
         std::string detail;
     };
+
+    auto serialize_items = [](const std::vector<Item>& list) -> std::string {
+        std::string out = "[";
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (i > 0) out += ",";
+            out += std::format(
+                "{{\"label\":{},\"kind\":{},\"detail\":{}}}",
+                json_escape(list[i].label), list[i].kind, json_escape(list[i].detail)
+            );
+        }
+        out += "]";
+        return out;
+    };
+
+    // Type-aware member (`obj.`) and enum (`Enum::`) completion when cursor position is provided
+    if (line && character) {
+        if (auto doc_it = documents_.find(uri); doc_it != documents_.end()) {
+            SourceFile raw_src(uri, doc_it->second);
+            const std::string_view line_text = raw_src.line_text(*line + 1);
+            const std::size_t cursor = std::min(*character, line_text.size());
+
+            // Walk back past any partial identifier already typed after `.` or `::`
+            std::size_t scan = cursor;
+            while (scan > 0 && (std::isalnum(static_cast<unsigned char>(line_text[scan - 1])) || line_text[scan - 1] == '_')) {
+                --scan;
+            }
+
+            const bool is_enum_scope = (scan >= 2 && line_text[scan - 1] == ':' && line_text[scan - 2] == ':');
+            const bool is_member_dot = (!is_enum_scope && scan >= 1 && line_text[scan - 1] == '.');
+            if (is_enum_scope || is_member_dot) {
+                std::size_t recv_end = is_enum_scope ? (scan - 2) : (scan - 1);
+                if (is_member_dot && recv_end > 0 && line_text[recv_end - 1] == '?') --recv_end; // optional chaining `?.`
+                while (recv_end > 0 && line_text[recv_end - 1] == ' ') --recv_end;
+                std::size_t recv_start = recv_end;
+                while (recv_start > 0 && (std::isalnum(static_cast<unsigned char>(line_text[recv_start - 1])) || line_text[recv_start - 1] == '_')) {
+                    --recv_start;
+                }
+                const std::string receiver(line_text.substr(recv_start, recv_end - recv_start));
+                if (!receiver.empty()) {
+                    const std::string sanitized = sanitize_incomplete_dot_line(doc_it->second, *line);
+                    const AnalyzedDoc doc = analyze_document(uri, sanitized, /*run_typecheck=*/false);
+
+                    // 1. Enum::Variant completion
+                    if (is_enum_scope) {
+                        std::vector<Item> variants;
+                        for (const auto& stmt : doc.merged_program.statements) {
+                            if (const auto* en = std::get_if<EnumDeclStmt>(&stmt->node); en && en->name == receiver) {
+                                for (const auto& v : en->variants) {
+                                    std::string detail = en->name + "::" + v;
+                                    if (auto pit = en->variant_payloads.find(v); pit != en->variant_payloads.end() && !pit->second.empty()) {
+                                        detail += "(";
+                                        for (std::size_t pi = 0; pi < pit->second.size(); ++pi) {
+                                            if (pi > 0) detail += ", ";
+                                            detail += pit->second[pi].name;
+                                        }
+                                        detail += ")";
+                                    }
+                                    variants.push_back({v, 20, std::move(detail)});
+                                }
+                            }
+                        }
+                        if (!variants.empty()) return serialize_items(variants);
+                    }
+
+                    // 2. Collect visible variable types (globals, params, locals, `self` inside enclosing type)
+                    std::unordered_map<std::string, std::string> var_types;
+                    const std::size_t target_one_line = *line + 1;
+                    for (const auto& stmt : doc.merged_program.statements) {
+                        if (const auto* v = std::get_if<VarDeclStmt>(&stmt->node)) {
+                            if (v->type) var_types[v->name] = type_expr_base_name(*v->type);
+                            else if (v->initializer) {
+                                if (std::string t = infer_expr_type_name(*v->initializer, var_types); !t.empty()) {
+                                    var_types[v->name] = std::move(t);
+                                }
+                            }
+                        } else if (const auto* f = std::get_if<FuncDeclStmt>(&stmt->node)) {
+                            const auto s_loc = doc.main_source->locate(stmt->span.start);
+                            const auto e_loc = doc.main_source->locate(stmt->span.end());
+                            if (target_one_line >= s_loc.line && target_one_line <= e_loc.line + 1) {
+                                for (const auto& p : f->params) {
+                                    if (p.type) var_types[p.name] = type_expr_base_name(*p.type);
+                                }
+                                collect_block_var_types(f->body, var_types);
+                            }
+                        } else if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node)) {
+                            const auto s_loc = doc.main_source->locate(stmt->span.start);
+                            const auto e_loc = doc.main_source->locate(stmt->span.end());
+                            if (target_one_line >= s_loc.line && target_one_line <= e_loc.line + 1) {
+                                var_types["self"] = td->name;
+                                for (const auto& m : td->methods) {
+                                    for (const auto& p : m.params) {
+                                        if (p.type) var_types[p.name] = type_expr_base_name(*p.type);
+                                    }
+                                    collect_block_var_types(m.body, var_types);
+                                }
+                            }
+                        }
+                    }
+
+                    std::string recv_type;
+                    if (auto vit = var_types.find(receiver); vit != var_types.end()) {
+                        recv_type = vit->second;
+                    }
+
+                    if (!recv_type.empty()) {
+                        std::vector<Item> members;
+                        if (recv_type == "string") {
+                            members = {
+                                {"len", 2, "func len() -> int"},
+                                {"is_empty", 2, "func is_empty() -> bool"},
+                                {"contains", 2, "func contains(sub: string) -> bool"},
+                                {"starts_with", 2, "func starts_with(pre: string) -> bool"},
+                                {"ends_with", 2, "func ends_with(suf: string) -> bool"},
+                                {"trim", 2, "func trim() -> string"},
+                                {"to_upper", 2, "func to_upper() -> string"},
+                                {"to_lower", 2, "func to_lower() -> string"},
+                                {"replace", 2, "func replace(from: string, to: string) -> string"},
+                                {"split", 2, "func split(sep: string) -> [string]"},
+                            };
+                        } else if (recv_type == "List") {
+                            members = {
+                                {"len", 2, "func len() -> int"},
+                                {"is_empty", 2, "func is_empty() -> bool"},
+                                {"push", 2, "func push(val: T) -> void"},
+                                {"pop", 2, "func pop() -> T"},
+                                {"remove_at", 2, "func remove_at(index: int) -> T"},
+                                {"contains", 2, "func contains(val: T) -> bool"},
+                                {"clear", 2, "func clear() -> void"},
+                            };
+                        } else if (recv_type == "Map") {
+                            members = {
+                                {"len", 2, "func len() -> int"},
+                                {"is_empty", 2, "func is_empty() -> bool"},
+                                {"get", 2, "func get(key: K) <decides> -> V"},
+                                {"has", 2, "func has(key: K) -> bool"},
+                                {"remove", 2, "func remove(key: K) -> bool"},
+                                {"clear", 2, "func clear() -> void"},
+                                {"keys", 2, "func keys() -> [K]"},
+                                {"values", 2, "func values() -> [V]"},
+                            };
+                        } else if (recv_type == "Weak") {
+                            members = {
+                                {"is_alive", 2, "func is_alive() -> bool"},
+                                {"get", 2, "func get() -> T?"},
+                            };
+                        } else {
+                            // User-defined struct / class / component / interface
+                            for (const auto& stmt : doc.merged_program.statements) {
+                                if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node); td && td->name == recv_type) {
+                                    for (const auto& f : td->fields) {
+                                        members.push_back({f.name, 5, std::format("{} {}: {}", f.is_mutable ? "var" : "let", f.name, f.type.name)});
+                                    }
+                                    for (const auto& m : td->methods) {
+                                        if (m.name.starts_with("__op_")) continue;
+                                        members.push_back({m.name, 2, format_func_sig(m)});
+                                    }
+                                    for (const auto& sig : td->signals) {
+                                        members.push_back({sig.name, 23, std::format("signal {}", sig.name)});
+                                    }
+                                } else if (const auto* iface = std::get_if<InterfaceDeclStmt>(&stmt->node); iface && iface->name == recv_type) {
+                                    for (const auto& m : iface->methods) {
+                                        std::string msig = "func " + m.name + "(...)";
+                                        if (m.return_type) msig += " -> " + m.return_type->name;
+                                        members.push_back({m.name, 2, std::move(msig)});
+                                    }
+                                }
+                            }
+                        }
+                        if (!members.empty()) return serialize_items(members);
+                    }
+                }
+            }
+        }
+    }
 
     std::vector<Item> items = {
         {"func", 14, "Declare a function"},
@@ -681,6 +938,57 @@ std::string LspServer::build_signature_help_json(const std::string& uri, std::si
     return "null";
 }
 
+std::string LspServer::build_references_json(const std::string& uri, std::size_t line, std::size_t character) {
+    auto it = documents_.find(uri);
+    if (it == documents_.end()) return "[]";
+
+    const AnalyzedDoc doc = analyze_document(uri, it->second, /*run_typecheck=*/false);
+    const std::string target = word_at_position(*doc.main_source, line, character);
+    if (target.empty()) return "[]";
+
+    // Collect deduplicated (uri, text) across active doc, imported files, and any other open documents
+    std::vector<std::pair<std::string, std::string>> files;
+    std::unordered_set<std::string> seen_uris;
+    files.emplace_back(uri, it->second);
+    seen_uris.insert(uri);
+    for (const auto& [imp_uri, imp_text] : doc.imported_files) {
+        if (seen_uris.insert(imp_uri).second) {
+            files.emplace_back(imp_uri, imp_text);
+        }
+    }
+    for (const auto& [open_uri, open_text] : documents_) {
+        if (seen_uris.insert(open_uri).second) {
+            files.emplace_back(open_uri, open_text);
+        }
+    }
+
+    std::string out = "[";
+    bool first = true;
+    for (const auto& [furi, ftext] : files) {
+        SourceFile src(furi, ftext);
+        DiagnosticEngine d;
+        Lexer lex(src, d);
+        for (const auto& tok : lex.tokenize()) {
+            if (tok.kind == TokenKind::Identifier && tok.lexeme == target) {
+                if (!first) out += ",";
+                first = false;
+                const auto s = src.locate(tok.span.start);
+                const auto e = src.locate(tok.span.end());
+                out += std::format(
+                    "{{\"uri\":{},\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
+                    json_escape(furi),
+                    s.line > 0 ? s.line - 1 : 0,
+                    s.column > 0 ? s.column - 1 : 0,
+                    e.line > 0 ? e.line - 1 : 0,
+                    e.column > 0 ? e.column - 1 : 0
+                );
+            }
+        }
+    }
+    out += "]";
+    return out;
+}
+
 std::string LspServer::build_rename_json(
     const std::string& uri,
     std::size_t line,
@@ -690,35 +998,59 @@ std::string LspServer::build_rename_json(
     auto it = documents_.find(uri);
     if (it == documents_.end() || new_name.empty()) return "null";
 
-    SourceFile source(uri, it->second);
-    const std::string target = word_at_position(source, line, character);
+    const AnalyzedDoc doc = analyze_document(uri, it->second, /*run_typecheck=*/false);
+    const std::string target = word_at_position(*doc.main_source, line, character);
     if (target.empty()) return "null";
 
-    DiagnosticEngine diag;
-    Lexer lexer(source, diag);
-    const auto tokens = lexer.tokenize();
-
-    std::string edits = "[";
-    bool first = true;
-    for (const auto& tok : tokens) {
-        if (tok.kind == TokenKind::Identifier && tok.lexeme == target) {
-            if (!first) edits += ",";
-            first = false;
-            const auto s = source.locate(tok.span.start);
-            const auto e = source.locate(tok.span.end());
-            edits += std::format(
-                "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}",
-                s.line > 0 ? s.line - 1 : 0,
-                s.column > 0 ? s.column - 1 : 0,
-                e.line > 0 ? e.line - 1 : 0,
-                e.column > 0 ? e.column - 1 : 0,
-                json_escape(new_name)
-            );
+    std::vector<std::pair<std::string, std::string>> files;
+    std::unordered_set<std::string> seen_uris;
+    files.emplace_back(uri, it->second);
+    seen_uris.insert(uri);
+    for (const auto& [imp_uri, imp_text] : doc.imported_files) {
+        if (seen_uris.insert(imp_uri).second) {
+            files.emplace_back(imp_uri, imp_text);
         }
     }
-    edits += "]";
-    if (first) return "null";
-    return std::format("{{\"changes\":{{{}:{}}}}}", json_escape(uri), edits);
+    for (const auto& [open_uri, open_text] : documents_) {
+        if (seen_uris.insert(open_uri).second) {
+            files.emplace_back(open_uri, open_text);
+        }
+    }
+
+    std::string changes = "{";
+    bool first_file = true;
+    for (const auto& [furi, ftext] : files) {
+        SourceFile src(furi, ftext);
+        DiagnosticEngine diag;
+        Lexer lexer(src, diag);
+        std::string edits = "[";
+        bool first_edit = true;
+        for (const auto& tok : lexer.tokenize()) {
+            if (tok.kind == TokenKind::Identifier && tok.lexeme == target) {
+                if (!first_edit) edits += ",";
+                first_edit = false;
+                const auto s = src.locate(tok.span.start);
+                const auto e = src.locate(tok.span.end());
+                edits += std::format(
+                    "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}",
+                    s.line > 0 ? s.line - 1 : 0,
+                    s.column > 0 ? s.column - 1 : 0,
+                    e.line > 0 ? e.line - 1 : 0,
+                    e.column > 0 ? e.column - 1 : 0,
+                    json_escape(new_name)
+                );
+            }
+        }
+        edits += "]";
+        if (!first_edit) {
+            if (!first_file) changes += ",";
+            first_file = false;
+            changes += std::format("{}:{}", json_escape(furi), edits);
+        }
+    }
+    changes += "}";
+    if (first_file) return "null";
+    return std::format("{{\"changes\":{}}}", changes);
 }
 
 void LspServer::handle_message(const std::string& json) {
@@ -734,6 +1066,7 @@ void LspServer::handle_message(const std::string& json) {
             "\"textDocumentSync\":1,"
             "\"hoverProvider\":true,"
             "\"definitionProvider\":true,"
+            "\"referencesProvider\":true,"
             "\"documentSymbolProvider\":true,"
             "\"documentFormattingProvider\":true,"
             "\"renameProvider\":true,"
@@ -801,9 +1134,19 @@ void LspServer::handle_message(const std::string& json) {
         return;
     }
 
+    if (*method == "textDocument/references" && id) {
+        const auto uri = extract_json_string(json, "uri").value_or("");
+        const auto line = extract_json_uint(json, "line").value_or(0);
+        const auto ch = extract_json_uint(json, "character").value_or(0);
+        send_message(std::format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", *id, build_references_json(uri, line, ch)));
+        return;
+    }
+
     if (*method == "textDocument/completion" && id) {
         const auto uri = extract_json_string(json, "uri").value_or("");
-        send_message(std::format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", *id, build_completions_json(uri)));
+        const auto line = extract_json_uint(json, "line");
+        const auto ch = extract_json_uint(json, "character");
+        send_message(std::format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", *id, build_completions_json(uri, line, ch)));
         return;
     }
 

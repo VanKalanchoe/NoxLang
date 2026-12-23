@@ -42,14 +42,15 @@ struct ExportedFieldInfo {
 /// Generic C++ listener callback for subscribing to NoxLang `signal` emissions.
 using SignalListener = std::function<void(VM&, std::span<const VMValue>)>;
 
-/// Live local variable snapshot captured for the DAP step-debugger.
+/// Live local/global variable snapshot captured for debuggers (NoxEditor / DAP).
 struct DebugVariable {
     std::string name;
     std::string value;
     std::string type;
+    VMValue raw{};
 };
 
-/// Live call frame snapshot captured for the DAP step-debugger.
+/// Live call frame snapshot captured for debuggers (NoxEditor / DAP).
 struct DebugFrameInfo {
     std::string function_name;
     std::size_t line = 0;
@@ -57,12 +58,13 @@ struct DebugFrameInfo {
     std::vector<DebugVariable> locals;
 };
 
-/// Live pause snapshot passed to an attached `DebugHook` (e.g. `noxlang dap`).
+/// Live pause snapshot passed to an attached `DebugHook` (e.g. `DebugSession` / `noxlang dap`).
 struct DebugState {
     std::size_t line = 0;
     std::size_t column = 0;
     std::size_t frame_depth = 0;
     std::vector<DebugFrameInfo> frames;
+    std::vector<DebugVariable> globals;
 };
 
 /// Return true to continue execution, false to abort the debugged program.

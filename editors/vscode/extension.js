@@ -198,6 +198,24 @@ function activate(context) {
         return new vscode.Location(vscode.Uri.parse(res.uri), r);
       }
     }),
+    vscode.languages.registerReferenceProvider("noxl", {
+      async provideReferences(doc, pos) {
+        const res = await sendRequest("textDocument/references", {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character },
+          context: { includeDeclaration: true }
+        });
+        return (res || []).map((loc) => {
+          const r = new vscode.Range(
+            loc.range.start.line,
+            loc.range.start.character,
+            loc.range.end.line,
+            loc.range.end.character
+          );
+          return new vscode.Location(vscode.Uri.parse(loc.uri), r);
+        });
+      }
+    }),
     vscode.languages.registerDocumentSymbolProvider("noxl", {
       async provideDocumentSymbols(doc) {
         const res = await sendRequest("textDocument/documentSymbol", {

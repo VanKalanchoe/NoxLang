@@ -16,6 +16,8 @@ namespace nox {
 
 namespace {
 
+constexpr int kGlobalsScopeRef = 50000;
+
 std::string json_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 2);
@@ -93,18 +95,62 @@ bool extract_json_bool(std::string_view json, std::string_view key) {
     return json.substr(pos, 4) == "true";
 }
 
-std::vector<std::size_t> extract_breakpoint_lines(std::string_view json) {
-    std::vector<std::size_t> lines;
-    std::size_t pos = 0;
-    while (true) {
-        const std::size_t found = json.find("\"line\"", pos);
-        if (found == std::string_view::npos) break;
-        if (auto val = extract_json_int(json, "line", found); val && *val > 0) {
-            lines.push_back(static_cast<std::size_t>(*val));
+/// Parses `"breakpoints": [ {"line": 10, "condition": "x > 2"}, ... ]` from a DAP `setBreakpoints` request.
+std::vector<BreakpointSpec> extract_breakpoint_specs(std::string_view json) {
+    std::vector<BreakpointSpec> specs;
+    const std::size_t arr_key = json.find("\"breakpoints\"");
+    if (arr_key == std::string_view::npos) return specs;
+    const std::size_t arr_start = json.find('[', arr_key);
+    if (arr_start == std::string_view::npos) return specs;
+
+    std::size_t pos = arr_start + 1;
+    while (pos < json.size()) {
+        while (pos < json.size() && json[pos] != '{' && json[pos] != ']') ++pos;
+        if (pos >= json.size() || json[pos] == ']') break;
+        const std::size_t obj_start = pos;
+        int depth = 0;
+        bool in_str = false;
+        while (pos < json.size()) {
+            const char c = json[pos++];
+            if (in_str) {
+                if (c == '\\' && pos < json.size()) ++pos;
+                else if (c == '"') in_str = false;
+            } else {
+                if (c == '"') in_str = true;
+                else if (c == '{') ++depth;
+                else if (c == '}') {
+                    if (--depth == 0) break;
+                }
+            }
         }
-        pos = found + 6;
+        const std::string_view obj = json.substr(obj_start, pos - obj_start);
+        if (auto line = extract_json_int(obj, "line"); line && *line > 0) {
+            BreakpointSpec spec;
+            spec.line = static_cast<std::size_t>(*line);
+            if (auto cond = extract_json_string(obj, "condition")) {
+                spec.condition = std::move(*cond);
+            }
+            specs.push_back(std::move(spec));
+        }
     }
-    return lines;
+    return specs;
+}
+
+std::string serialize_variables_json(DebugSession& session, const std::vector<DebugVariable>& vars) {
+    std::string vars_json = "[";
+    for (std::size_t i = 0; i < vars.size(); ++i) {
+        if (i > 0) vars_json += ",";
+        const int child_ref = session.register_value_ref(vars[i].raw);
+        vars_json += std::format(
+            "{{\"name\":{},\"value\":{},\"type\":{},\"variablesReference\":{}}}",
+            json_escape(vars[i].name),
+            json_escape(vars[i].value),
+            json_escape(vars[i].type),
+            child_ref
+        );
+    }
+    vars_json += "]";
+    return vars_json;
 }
 
 } // namespace
@@ -161,15 +207,14 @@ void DapServer::send_event(const std::string& event_name, const std::string& bod
 }
 
 void DapServer::handle_set_breakpoints(int req_seq, const std::string& msg) {
-    breakpoints_.clear();
-    const auto lines = extract_breakpoint_lines(msg);
+    auto specs = extract_breakpoint_specs(msg);
     std::string bps_json = "[";
-    for (std::size_t i = 0; i < lines.size(); ++i) {
-        breakpoints_.insert(lines[i]);
+    for (std::size_t i = 0; i < specs.size(); ++i) {
         if (i > 0) bps_json += ",";
-        bps_json += std::format("{{\"verified\":true,\"line\":{}}}", lines[i]);
+        bps_json += std::format("{{\"verified\":true,\"line\":{}}}", specs[i].line);
     }
     bps_json += "]";
+    session_.set_breakpoints(std::move(specs));
     send_response(req_seq, "setBreakpoints", true, std::format("{{\"breakpoints\":{}}}", bps_json));
 }
 
@@ -205,28 +250,10 @@ void DapServer::run_program() {
     VM vm(script_out);
     vm.load(std::move(*mod));
 
-    mode_ = stop_on_entry_ ? RunMode::StepIn : RunMode::Continue;
+    if (stop_on_entry_) session_.step_in();
+    else session_.continue_exec();
 
-    vm.set_debug_hook([&](const DebugState& state) -> bool {
-        if (disconnected_) return false;
-
-        bool should_stop = false;
-        std::string reason = "step";
-        if (breakpoints_.contains(state.line)) {
-            should_stop = true;
-            reason = "breakpoint";
-        } else if (mode_ == RunMode::StepIn) {
-            should_stop = true;
-            reason = "step";
-        } else if (mode_ == RunMode::StepOver && state.frame_depth <= step_target_depth_) {
-            should_stop = true;
-            reason = "step";
-        }
-
-        if (!should_stop) {
-            return true;
-        }
-
+    session_.attach(vm, [&](DebugSession& sess, const DebugState& state, std::string_view reason) {
         // Flush any script output produced so far
         if (std::string pending = script_out.str(); !pending.empty()) {
             script_out.str("");
@@ -236,7 +263,7 @@ void DapServer::run_program() {
 
         send_event("stopped", std::format("{{\"reason\":{},\"threadId\":1,\"allThreadsStopped\":true}}", json_escape(reason)));
 
-        // Paused command loop: inspect stack/locals or step/continue/disconnect
+        // Paused command loop: inspect stack/locals/globals/children, evaluate watches, or step/continue/disconnect
         std::string msg;
         while (read_message(msg)) {
             const int req_seq = extract_json_int(msg, "seq").value_or(0);
@@ -266,50 +293,75 @@ void DapServer::run_program() {
                     req_seq,
                     cmd,
                     true,
-                    std::format("{{\"scopes\":[{{\"name\":\"Locals\",\"variablesReference\":{},\"expensive\":false}}]}}", fid)
+                    std::format(
+                        "{{\"scopes\":["
+                        "{{\"name\":\"Locals\",\"variablesReference\":{},\"expensive\":false}},"
+                        "{{\"name\":\"Globals\",\"variablesReference\":{},\"expensive\":false}}"
+                        "]}}",
+                        fid, kGlobalsScopeRef
+                    )
                 );
             } else if (cmd == "variables") {
                 const int vref = extract_json_int(msg, "variablesReference").value_or(1);
-                std::string vars_json = "[";
-                if (vref >= 1 && static_cast<std::size_t>(vref) <= state.frames.size()) {
-                    const auto& locals = state.frames[static_cast<std::size_t>(vref - 1)].locals;
-                    for (std::size_t i = 0; i < locals.size(); ++i) {
-                        if (i > 0) vars_json += ",";
-                        vars_json += std::format(
-                            "{{\"name\":{},\"value\":{},\"type\":{},\"variablesReference\":0}}",
-                            json_escape(locals[i].name),
-                            json_escape(locals[i].value),
-                            json_escape(locals[i].type)
-                        );
-                    }
+                std::string vars_json = "[]";
+                if (vref == kGlobalsScopeRef) {
+                    vars_json = serialize_variables_json(sess, state.globals);
+                } else if (vref >= 1 && static_cast<std::size_t>(vref) <= state.frames.size()) {
+                    vars_json = serialize_variables_json(sess, state.frames[static_cast<std::size_t>(vref - 1)].locals);
+                } else if (vref > kGlobalsScopeRef) {
+                    vars_json = serialize_variables_json(sess, sess.children_for_ref(vref));
                 }
-                vars_json += "]";
                 send_response(req_seq, cmd, true, std::format("{{\"variables\":{}}}", vars_json));
+            } else if (cmd == "evaluate") {
+                const std::string expr = extract_json_string(msg, "expression").value_or("");
+                const int fid = extract_json_int(msg, "frameId").value_or(1);
+                const std::size_t frame_idx = (fid >= 1) ? static_cast<std::size_t>(fid - 1) : 0;
+                auto res = sess.evaluate(expr, frame_idx);
+                if (res) {
+                    const int child_ref = sess.register_value_ref(res->raw);
+                    send_response(
+                        req_seq,
+                        cmd,
+                        true,
+                        std::format(
+                            "{{\"result\":{},\"type\":{},\"variablesReference\":{}}}",
+                            json_escape(res->value),
+                            json_escape(res->type),
+                            child_ref
+                        )
+                    );
+                } else {
+                    send_response(req_seq, cmd, false, std::format("{{\"message\":{}}}", json_escape(res.error())));
+                }
             } else if (cmd == "setBreakpoints") {
                 handle_set_breakpoints(req_seq, msg);
             } else if (cmd == "continue") {
-                mode_ = RunMode::Continue;
+                sess.continue_exec();
                 send_response(req_seq, cmd, true, "{\"allThreadsContinued\":true}");
-                return true;
+                return;
             } else if (cmd == "next") {
-                mode_ = RunMode::StepOver;
-                step_target_depth_ = state.frame_depth;
+                sess.step_over();
                 send_response(req_seq, cmd, true);
-                return true;
+                return;
             } else if (cmd == "stepIn") {
-                mode_ = RunMode::StepIn;
+                sess.step_in();
                 send_response(req_seq, cmd, true);
-                return true;
+                return;
+            } else if (cmd == "stepOut") {
+                sess.step_out();
+                send_response(req_seq, cmd, true);
+                return;
             } else if (cmd == "disconnect" || cmd == "terminate") {
                 disconnected_ = true;
+                sess.abort();
                 send_response(req_seq, cmd, true);
-                return false;
+                return;
             } else {
                 send_response(req_seq, cmd, true);
             }
         }
         disconnected_ = true;
-        return false;
+        sess.abort();
     });
 
     auto res = vm.run(&loaded->entry_source(), &diag, /*invoke_main=*/true);
@@ -343,7 +395,11 @@ int DapServer::run() {
                 req_seq,
                 cmd,
                 true,
-                "{\"supportsConfigurationDoneRequest\":true,\"supportsStepBack\":false,\"supportsRestartRequest\":false}"
+                "{\"supportsConfigurationDoneRequest\":true,"
+                "\"supportsConditionalBreakpoints\":true,"
+                "\"supportsEvaluateForHovers\":true,"
+                "\"supportsStepBack\":false,"
+                "\"supportsRestartRequest\":false}"
             );
             send_event("initialized");
         } else if (cmd == "launch") {
