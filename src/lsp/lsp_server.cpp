@@ -111,9 +111,7 @@ std::optional<std::string> extract_json_id(std::string_view json) {
 
 std::filesystem::path uri_to_path(std::string_view uri) {
     std::string s(uri);
-    if (s.starts_with("file:///")) {
-        s = s.substr(8);
-    } else if (s.starts_with("file://")) {
+    if (s.starts_with("file://")) {
         s = s.substr(7);
     }
     // Percent-decode common sequences like %3A -> ':' and %20 -> ' '
@@ -127,6 +125,16 @@ std::filesystem::path uri_to_path(std::string_view uri) {
         } else {
             decoded.push_back(s[i]);
         }
+    }
+    // Normalize accidental extra leading slashes (e.g. `file:////home/...` -> `/home/...`)
+    while (decoded.size() >= 2 && decoded[0] == '/' && decoded[1] == '/') {
+        decoded.erase(decoded.begin());
+    }
+    // On Windows, `file:///C:/foo` decodes to `/C:/foo` -> strip leading `/` before drive letter.
+    // On POSIX (Linux/macOS), `file:///home/foo` decodes to `/home/foo` -> preserve leading `/`.
+    if (decoded.size() >= 3 && decoded[0] == '/' &&
+        std::isalpha(static_cast<unsigned char>(decoded[1])) && decoded[2] == ':') {
+        decoded.erase(decoded.begin());
     }
     return std::filesystem::path(decoded);
 }

@@ -32,7 +32,8 @@ TEST_CASE("NoxLang LSP v2 handles initialize, live diagnostics, hover, go-to-def
         else if (c == '\r') {}
         else escaped_text.push_back(c);
     }
-    const std::string uri = "file:///" + example_path.generic_string();
+    const std::string gpath = example_path.generic_string();
+    const std::string uri = (!gpath.empty() && gpath.front() == '/') ? ("file://" + gpath) : ("file:///" + gpath);
 
     std::string input;
     input += frame_lsp(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
