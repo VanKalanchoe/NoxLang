@@ -21,7 +21,9 @@ enum class DebugRunMode {
 
 struct BreakpointSpec {
     std::size_t line = 0;
-    std::string condition; // Optional NoxLang boolean expression, e.g. `hp < 50 && alive`
+    std::string condition;     // Optional NoxLang boolean expression, e.g. `hp < 50 && alive`
+    std::string hit_condition; // Optional hit count expression, e.g. `3`, `>= 5`, `% 10`
+    std::string log_message;   // Optional logpoint message with `{expr}` interpolation (logs without pausing!)
 };
 
 struct DebugEvalResult {
@@ -46,9 +48,18 @@ public:
     /// and inspect `frames()`, `expand_value()`, or `evaluate()`.
     using PauseHandler = std::function<void(DebugSession&, const DebugState&, std::string_view reason)>;
 
+    /// Called whenever a logpoint fires (without pausing execution).
+    using LogHandler = std::function<void(std::size_t line, const std::string& message)>;
+
     /// Configure breakpoints (replaces any existing breakpoints).
     void set_breakpoints(std::vector<BreakpointSpec> specs);
-    void set_breakpoint(std::size_t line, std::string condition = {});
+    void set_breakpoint(
+        std::size_t line,
+        std::string condition = {},
+        std::string hit_condition = {},
+        std::string log_message = {}
+    );
+    void set_log_handler(LogHandler handler) { log_handler_ = std::move(handler); }
     void remove_breakpoint(std::size_t line);
     void clear_breakpoints();
     [[nodiscard]] bool has_breakpoint(std::size_t line) const;
@@ -84,14 +95,24 @@ public:
 
 private:
     bool evaluate_condition(std::string_view condition, const DebugState& state) const;
+    bool matches_hit_condition(std::string_view hit_cond, std::size_t hit_count) const noexcept;
+    std::string format_log_message(std::string_view tmpl, const DebugState& state) const;
     bool on_vm_step(const DebugState& state);
 
-    std::unordered_map<std::size_t, std::string> breakpoints_; // line -> optional condition
+    struct BreakpointEntry {
+        std::string condition;
+        std::string hit_condition;
+        std::string log_message;
+        std::size_t hits = 0;
+    };
+
+    std::unordered_map<std::size_t, BreakpointEntry> breakpoints_; // line -> entry
     DebugRunMode mode_ = DebugRunMode::Continue;
     std::size_t step_target_depth_ = 0;
     bool pause_requested_ = false;
     bool aborted_ = false;
     PauseHandler pause_handler_;
+    LogHandler log_handler_;
 
     const DebugState* current_state_ = nullptr;
     std::vector<VMValue> expanded_refs_; // 1-indexed via kNestedRefBase + i

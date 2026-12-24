@@ -15,8 +15,8 @@ Inspired by **Verse**, **GDScript**, and **C#**, NoxLang gives you **one languag
 - **Verse Safety & Effects:** `<decides>` failable functions (`?`, `(cond)?`, `if let`), `<transacts>` automatic rollback on failure, and structured `<suspends>` concurrency (`sleep`, `race`, `sync`, `rush`, `branch`, `spawn`, `defer`, `await`).
 - **Modern Type System:** Value `struct`s (with operator overloading) vs. GC-managed `class`/`component`s, `interface`s, `Weak<T>` non-owning handles, optionals (`T?`, `none`, `??`, `?.`), Rust-style tagged-union `enum`s with exhaustive `match` destructuring, and monomorphized + interface-constrained generics (`struct Pair<A, B>`, `func hit<T: Damageable>`).
 - **Game Scripting Ergonomics:** First-class `signal`s (`.connect()`, `.emit()`, `await`, C++ bridge), rich `@export(min, max, step, category)` inspector metadata, `@persistable` schema validation with `to_json()` / `from_json<T>()`, default parameters, lambdas/closures, format specifiers (`{hp:.1}`, `{id:04}`, `{n:x}`), and deterministic `seed_rand(seed)`.
-- **Complete Tooling & Debugging:** Code formatter (`noxlang fmt`), binary `.noxc` bytecode cache (`noxlang compile-bc`), engine-agnostic C++ `nox::DebugSession` API (for built-in editor debuggers like NoxEditor/NoxUI), full **DAP** step-debugger (`noxlang dap` with conditional breakpoints, Step Over/In/Out, expandable structs/classes/lists/maps, Locals/Globals, and Watch evaluation), automatic `#line` `.noxl` mapping for native builds (`noxlang build --debug`), and a full **LSP** (`noxlang lsp` with type-aware `obj.` / `Enum::` completions, Find References, cross-file Rename, Signature Help, and Formatting).
-- **Tested:** **76/76 Catch2 v3 unit & parity tests** verifying identical behavior across the Bytecode VM and Native C++23 backend.
+- **Complete Tooling & Debugging:** Allman auto-formatter (`noxlang fmt` + format-on-Enter/Save), binary `.noxc` bytecode cache (`noxlang compile-bc`), built-in **VM Profiler** (`noxlang profile` + C++ `VMProfileReport`), compiler warnings (unused vars, unmutated `var`, unreachable code), engine-agnostic C++ `nox::DebugSession` API, full **DAP** step-debugger (`noxlang dap` with zero-config `F5`, conditional & hit-count breakpoints, Logpoints, Step Over/In/Out, expandable structs/classes/lists/maps, Locals/Globals, and Watch evaluation), automatic `#line` `.noxl` mapping (`noxlang build --debug`), and a full **LSP** (`noxlang lsp` with Inlay Type/Parameter Hints, `Ctrl+.` Quick Fixes, type-aware `obj.` / `Enum::` completions, method Go-to-Definition, Find References, cross-file Rename, and Signature Help).
+- **Tested:** **81/81 Catch2 v3 unit & parity tests** verifying identical behavior across the Bytecode VM and Native C++23 backend.
 
 ---
 
@@ -55,7 +55,7 @@ Open `docs-site/index.html` directly in any browser (zero install, works offline
 # 3. Build libnox, noxlang CLI, and Catch2 tests
 cmake --build build
 
-# 4. Run all 76 Catch2 tests
+# 4. Run all 81 Catch2 tests
 ctest --test-dir build --parallel 4 --output-on-failure
 ```
 
@@ -86,8 +86,9 @@ ctest --test-dir build --parallel 4 --output-on-failure
 # Format .noxl files (or verify formatting in CI with --check)
 .\build\noxlang.exe fmt examples\hello.noxl --check
 
-# Benchmark Bytecode VM vs. Native C++23
+# Benchmark Bytecode VM vs. Native C++23 & profile hot functions
 .\build\noxlang.exe bench examples\bench_fib.noxl
+.\build\noxlang.exe profile examples\bench_fib.noxl
 
 # Scaffold a new project & run *_test.noxl scripts
 .\build\noxlang.exe new MyGameScripts
@@ -125,7 +126,7 @@ Or install the packaged `.vsix` via VS Code (`Extensions -> ... -> Install from 
 - `editors/vscode/` — Zero-dependency VS Code extension
 - `docs/`, `docs-site/` — Language specs (`spec_v0.1.md`, `spec_v0.2.md`) and interactive docs website
 - `benchmarks/` — Cross-language benchmarks (NoxLang, C++23, C#, Python)
-- `examples/`, `tests/` — Example `.noxl` scripts and 76 Catch2 v3 tests
+- `examples/`, `tests/` — Example `.noxl` scripts and 81 Catch2 v3 tests
 
 ## License
 

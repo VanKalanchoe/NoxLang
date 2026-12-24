@@ -37,6 +37,7 @@ void print_help() {
         << "  noxlang compile-bc <file> [-o out]   Precompile a .noxl script into a binary .noxc bytecode cache\n"
         << "  noxlang build <file.noxl> [--debug] [-o out]  Compile to a native executable (C++23 -O3, or -g with --debug)\n"
         << "  noxlang bench <file.noxl>            Benchmark Bytecode VM vs. Native -O2 binary\n"
+        << "  noxlang profile <file.noxl>          Profile hot functions, GC pauses, and fibers on the VM\n"
         << "  noxlang new <project_name>           Scaffold a new NoxLang project (noxlang.toml)\n"
         << "  noxlang test [dir]                   Discover and run *_test.noxl scripts\n"
         << "  noxlang emit-cpp <file.noxl>         Print generated C++23 code for a .noxl file\n"
@@ -99,7 +100,69 @@ int check_file(const std::string& path) {
         return 1;
     }
 
-    std::cout << std::format("ok: `{}` passed type checking with 0 errors\n", path);
+    if (!diag.diagnostics().empty()) {
+        std::cerr << diag.format_all(loaded->entry_source());
+    }
+    std::cout << std::format("ok: `{}` passed type checking with 0 errors ({} warnings)\n", path, diag.diagnostics().size());
+    return 0;
+}
+
+int profile_file(const std::string& path) {
+    nox::DiagnosticEngine diag;
+    nox::ModuleLoader loader;
+    auto loaded = loader.load(path, diag);
+    if (!loaded) {
+        std::cerr << loaded.error() << "\n";
+        return 1;
+    }
+
+    nox::TypeChecker checker;
+    if (!checker.check(loaded->program, diag)) {
+        std::cerr << diag.format_all(loaded->entry_source());
+        return 1;
+    }
+
+    nox::BytecodeCompiler compiler;
+    auto mod = compiler.compile(loaded->entry_source(), loaded->program, diag);
+    if (!mod) {
+        std::cerr << diag.format_all(loaded->entry_source());
+        return 1;
+    }
+
+    std::ostringstream script_out;
+    nox::VM vm(script_out);
+    vm.set_profiling(true);
+    vm.load(std::move(*mod));
+
+    auto res = vm.run(&loaded->entry_source(), &diag, /*invoke_main=*/true);
+    if (!res) {
+        std::cerr << diag.format_all(loaded->entry_source());
+        return 1;
+    }
+    int safety_ticks = 0;
+    while (vm.active_fiber_count() > 0 && safety_ticks++ < 10000) {
+        auto tr = vm.tick(0.1, &loaded->entry_source(), &diag);
+        if (!tr) {
+            std::cerr << diag.format_all(loaded->entry_source());
+            return 1;
+        }
+    }
+
+    const nox::VMProfileReport rep = vm.profile_report();
+    std::cout << std::format("Profile: {}\n", path);
+    std::cout << std::format(
+        "  Total: {:.3f} ms | Instructions: {} | GC: {} runs ({:.3f} ms) | Peak Fibers: {}\n\n",
+        rep.total_ms, rep.instructions, rep.gc_runs, rep.gc_total_ms, rep.peak_fibers
+    );
+    std::cout << std::format("  {:<28} {:>10} {:>12} {:>12} {:>8}\n", "Function", "Calls", "Self (ms)", "Incl (ms)", "% Total");
+    std::cout << "  " << std::string(74, '-') << "\n";
+    for (const auto& fn : rep.functions) {
+        const double pct = rep.total_ms > 0.0001 ? (fn.self_ms / rep.total_ms) * 100.0 : 0.0;
+        std::cout << std::format(
+            "  {:<28} {:>10} {:>12.3f} {:>12.3f} {:>7.1f}%\n",
+            fn.name, fn.calls, fn.self_ms, fn.inclusive_ms, pct
+        );
+    }
     return 0;
 }
 
@@ -639,6 +702,13 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         return bench_file(argv[2]);
+    }
+    if (cmd == "profile") {
+        if (argc < 3) {
+            std::cerr << "error: expected a `.noxl` file path after `profile`\n";
+            return 1;
+        }
+        return profile_file(argv[2]);
     }
     if (cmd == "run") {
         if (argc < 3) {

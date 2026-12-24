@@ -36,6 +36,8 @@ private:
     std::string build_formatting_json(const std::string& uri);
     std::string build_signature_help_json(const std::string& uri, std::size_t line, std::size_t character);
     std::string build_rename_json(const std::string& uri, std::size_t line, std::size_t character, const std::string& new_name);
+    std::string build_inlay_hints_json(const std::string& uri);
+    std::string build_code_actions_json(const std::string& uri, std::size_t start_line, std::size_t end_line);
 
     std::istream& in_;
     std::ostream& out_;

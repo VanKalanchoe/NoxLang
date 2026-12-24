@@ -70,6 +70,24 @@ struct DebugState {
 /// Return true to continue execution, false to abort the debugged program.
 using DebugHook = std::function<bool(const DebugState&)>;
 
+/// Per-function timing statistics collected when VM profiling is enabled.
+struct ProfileFunctionStats {
+    std::string name;
+    std::uint64_t calls = 0;
+    double inclusive_ms = 0.0;
+    double self_ms = 0.0;
+};
+
+/// Full VM execution profile snapshot (usable by `noxlang profile` or NoxEditor's Profiler panel).
+struct VMProfileReport {
+    double total_ms = 0.0;
+    std::uint64_t instructions = 0;
+    std::uint64_t gc_runs = 0;
+    double gc_total_ms = 0.0;
+    std::size_t peak_fibers = 0;
+    std::vector<ProfileFunctionStats> functions; // Sorted by self_ms descending
+};
+
 /// Engine-agnostic Stack Bytecode Virtual Machine for NoxLang:
 /// - Tracing Mark-and-Sweep Garbage Collection (handles reference cycles)
 /// - Generic C++ Host Function Bridge (`register_host` / `bind_function`)
@@ -158,6 +176,12 @@ public:
     /// Attach or clear an optional line-level step-debugger hook (zero overhead when unset).
     void set_debug_hook(DebugHook hook) { debug_hook_ = std::move(hook); }
     [[nodiscard]] bool has_debug_hook() const noexcept { return static_cast<bool>(debug_hook_); }
+
+    /// Built-in VM profiler (zero overhead when disabled).
+    void set_profiling(bool enabled) noexcept { profiling_enabled_ = enabled; }
+    [[nodiscard]] bool is_profiling() const noexcept { return profiling_enabled_; }
+    void reset_profile();
+    [[nodiscard]] VMProfileReport profile_report() const;
 
 private:
     struct CallFrame {
@@ -300,6 +324,13 @@ private:
     const SourceFile* active_source_ = nullptr;
     DiagnosticEngine* active_diagnostics_ = nullptr;
     DebugHook debug_hook_;
+
+    bool profiling_enabled_ = false;
+    double prof_total_ms_ = 0.0;
+    std::uint64_t prof_gc_runs_ = 0;
+    double prof_gc_total_ms_ = 0.0;
+    std::size_t prof_peak_fibers_ = 0;
+    std::unordered_map<std::string, ProfileFunctionStats> prof_functions_;
 };
 
 } // namespace nox

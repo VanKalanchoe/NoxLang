@@ -110,6 +110,7 @@ if(NOX_BUILD_TESTS)
         tests/tier3_tests.cpp
         tests/group_c_tests.cpp
         tests/tooling_debug_tests.cpp
+        tests/qol_tests.cpp
     )
     target_link_libraries(nox_tests PRIVATE nox::nox Catch2::Catch2WithMain)
     target_compile_definitions(nox_tests PRIVATE NOX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

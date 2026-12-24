@@ -427,6 +427,56 @@ function activate(context) {
         return edit;
       }
     }),
+    vscode.languages.registerInlayHintsProvider("noxl", {
+      async provideInlayHints(doc, range) {
+        const res = await sendRequest("textDocument/inlayHint", {
+          textDocument: { uri: doc.uri.toString() },
+          range: {
+            start: { line: range.start.line, character: range.start.character },
+            end: { line: range.end.line, character: range.end.character }
+          }
+        });
+        return (res || []).map((h) => {
+          const pos = new vscode.Position(h.position.line, h.position.character);
+          const kind = h.kind === 1 ? vscode.InlayHintKind.Type : vscode.InlayHintKind.Parameter;
+          const hint = new vscode.InlayHint(pos, h.label, kind);
+          hint.paddingLeft = !!h.paddingLeft;
+          hint.paddingRight = !!h.paddingRight;
+          return hint;
+        });
+      }
+    }),
+    vscode.languages.registerCodeActionsProvider(
+      "noxl",
+      {
+        async provideCodeActions(doc, range) {
+          flushDocumentChange(doc);
+          const res = await sendRequest("textDocument/codeAction", {
+            textDocument: { uri: doc.uri.toString() },
+            range: {
+              start: { line: range.start.line, character: range.start.character },
+              end: { line: range.end.line, character: range.end.character }
+            }
+          });
+          return (res || []).map((a) => {
+            const action = new vscode.CodeAction(a.title, vscode.CodeActionKind.QuickFix);
+            if (a.edit && a.edit.changes) {
+              const wsEdit = new vscode.WorkspaceEdit();
+              for (const [uriStr, edits] of Object.entries(a.edit.changes)) {
+                const uri = vscode.Uri.parse(uriStr);
+                for (const e of edits) {
+                  const r = new vscode.Range(e.range.start.line, e.range.start.character, e.range.end.line, e.range.end.character);
+                  wsEdit.replace(uri, r, e.newText);
+                }
+              }
+              action.edit = wsEdit;
+            }
+            return action;
+          });
+        }
+      },
+      { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }
+    ),
     // Zero-config F5 debugging: pressing F5 on ANY .noxl file works immediately without a launch.json!
     vscode.debug.registerDebugConfigurationProvider("noxlang", {
       provideDebugConfigurations() {

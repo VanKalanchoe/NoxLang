@@ -130,6 +130,12 @@ std::vector<BreakpointSpec> extract_breakpoint_specs(std::string_view json) {
             if (auto cond = extract_json_string(obj, "condition")) {
                 spec.condition = std::move(*cond);
             }
+            if (auto hit = extract_json_string(obj, "hitCondition")) {
+                spec.hit_condition = std::move(*hit);
+            }
+            if (auto log = extract_json_string(obj, "logMessage")) {
+                spec.log_message = std::move(*log);
+            }
             specs.push_back(std::move(spec));
         }
     }
@@ -252,6 +258,10 @@ void DapServer::run_program() {
 
     if (stop_on_entry_) session_.step_in();
     else session_.continue_exec();
+
+    session_.set_log_handler([&](std::size_t, const std::string& log_line) {
+        send_event("output", std::format("{{\"category\":\"console\",\"output\":{}}}", json_escape(log_line + "\n")));
+    });
 
     session_.attach(vm, [&](DebugSession& sess, const DebugState& state, std::string_view reason) {
         // Flush any script output produced so far
@@ -397,6 +407,8 @@ int DapServer::run() {
                 true,
                 "{\"supportsConfigurationDoneRequest\":true,"
                 "\"supportsConditionalBreakpoints\":true,"
+                "\"supportsHitConditionalBreakpoints\":true,"
+                "\"supportsLogPoints\":true,"
                 "\"supportsEvaluateForHovers\":true,"
                 "\"supportsStepBack\":false,"
                 "\"supportsRestartRequest\":false}"

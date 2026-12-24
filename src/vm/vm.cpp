@@ -328,8 +328,43 @@ void VM::mark_roots() {
 }
 
 std::size_t VM::collect_garbage() {
+    if (profiling_enabled_) [[unlikely]] {
+        const auto t0 = std::chrono::steady_clock::now();
+        mark_roots();
+        const std::size_t freed = heap_.finish_collection();
+        const auto t1 = std::chrono::steady_clock::now();
+        ++prof_gc_runs_;
+        prof_gc_total_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return freed;
+    }
     mark_roots();
     return heap_.finish_collection();
+}
+
+void VM::reset_profile() {
+    prof_total_ms_ = 0.0;
+    prof_gc_runs_ = 0;
+    prof_gc_total_ms_ = 0.0;
+    prof_peak_fibers_ = 0;
+    prof_functions_.clear();
+}
+
+VMProfileReport VM::profile_report() const {
+    VMProfileReport rep;
+    rep.total_ms = prof_total_ms_;
+    rep.instructions = instructions_executed_;
+    rep.gc_runs = prof_gc_runs_;
+    rep.gc_total_ms = prof_gc_total_ms_;
+    rep.peak_fibers = prof_peak_fibers_;
+    rep.functions.reserve(prof_functions_.size());
+    for (const auto& [_, st] : prof_functions_) {
+        rep.functions.push_back(st);
+    }
+    std::sort(rep.functions.begin(), rep.functions.end(), [](const ProfileFunctionStats& a, const ProfileFunctionStats& b) {
+        if (a.self_ms != b.self_ms) return a.self_ms > b.self_ms;
+        return a.calls > b.calls;
+    });
+    return rep;
 }
 
 bool VM::gc_step(std::size_t work_budget) {
@@ -369,6 +404,9 @@ VM::Fiber* VM::create_fiber() {
     f->frames.reserve(64);
     Fiber* raw = f.get();
     fibers_.push_back(std::move(f));
+    if (profiling_enabled_) [[unlikely]] {
+        prof_peak_fibers_ = std::max(prof_peak_fibers_, active_fiber_count());
+    }
     return raw;
 }
 

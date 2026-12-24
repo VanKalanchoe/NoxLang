@@ -1177,6 +1177,330 @@ std::string LspServer::build_rename_json(
     return std::format("{{\"changes\":{}}}", changes);
 }
 
+std::string LspServer::build_inlay_hints_json(const std::string& uri) {
+    auto it = documents_.find(uri);
+    if (it == documents_.end()) return "[]";
+
+    const AnalyzedDoc doc = analyze_document(uri, it->second, /*run_typecheck=*/false);
+    const SourceFile& src = *doc.main_source;
+
+    // Build lookup tables for parameter names & return types (user funcs, methods, builtins)
+    std::unordered_map<std::string, std::vector<std::string>> fn_params;
+    std::unordered_map<std::string, std::string> fn_returns;
+    for (const auto& b : builtin_signatures()) {
+        std::vector<std::string> pnames;
+        for (std::string_view p : b.params) {
+            const std::size_t colon = p.find(':');
+            std::string_view n = (colon == std::string_view::npos) ? p : p.substr(0, colon);
+            if (!n.empty() && n != "args...") pnames.emplace_back(n);
+        }
+        fn_params[std::string(b.name)] = std::move(pnames);
+        const std::size_t arrow = b.signature.find("-> ");
+        if (arrow != std::string_view::npos) {
+            fn_returns[std::string(b.name)] = std::string(b.signature.substr(arrow + 3));
+        }
+    }
+    for (const auto& stmt : doc.merged_program.statements) {
+        if (const auto* f = std::get_if<FuncDeclStmt>(&stmt->node)) {
+            std::vector<std::string> pnames;
+            for (const auto& p : f->params) pnames.push_back(p.name);
+            fn_params[f->name] = std::move(pnames);
+            if (f->return_type) fn_returns[f->name] = type_expr_base_name(*f->return_type);
+        } else if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node)) {
+            std::vector<std::string> fnames;
+            for (const auto& fld : td->fields) fnames.push_back(fld.name);
+            fn_params[td->name] = std::move(fnames);
+            fn_returns[td->name] = td->name;
+            for (const auto& m : td->methods) {
+                std::vector<std::string> mp;
+                for (const auto& p : m.params) mp.push_back(p.name);
+                fn_params[td->name + "." + m.name] = std::move(mp);
+                if (m.return_type) fn_returns[td->name + "." + m.name] = type_expr_base_name(*m.return_type);
+            }
+        }
+    }
+
+    struct Hint {
+        std::size_t line = 0; // 0-based
+        std::size_t col = 0;  // 0-based
+        std::string label;
+        int kind = 1;         // 1 = Type, 2 = Parameter
+    };
+    std::vector<Hint> hints;
+
+    auto infer_rich_type = [&](const Expr& e, const std::unordered_map<std::string, std::string>& env) -> std::string {
+        if (const auto* call = std::get_if<CallExpr>(&e.node)) {
+            if (const auto* id = std::get_if<IdentifierExpr>(&call->callee->node)) {
+                if (auto rit = fn_returns.find(id->name); rit != fn_returns.end()) return rit->second;
+            } else if (const auto* mem = std::get_if<MemberExpr>(&call->callee->node)) {
+                const std::string rt = infer_expr_type_name(*mem->object, env);
+                if (!rt.empty()) {
+                    if (auto rit = fn_returns.find(rt + "." + mem->member); rit != fn_returns.end()) return rit->second;
+                }
+            }
+        }
+        return infer_expr_type_name(e, env);
+    };
+
+    auto visit_expr = [&](auto&& self, const Expr& e, const std::unordered_map<std::string, std::string>& env) -> void {
+        if (const auto* call = std::get_if<CallExpr>(&e.node)) {
+            const std::vector<std::string>* pnames = nullptr;
+            if (const auto* id = std::get_if<IdentifierExpr>(&call->callee->node)) {
+                if (auto pit = fn_params.find(id->name); pit != fn_params.end()) pnames = &pit->second;
+            } else if (const auto* mem = std::get_if<MemberExpr>(&call->callee->node)) {
+                const std::string rt = infer_expr_type_name(*mem->object, env);
+                if (!rt.empty()) {
+                    if (auto pit = fn_params.find(rt + "." + mem->member); pit != fn_params.end()) pnames = &pit->second;
+                }
+            }
+            if (pnames && call->args.size() >= 2) {
+                for (std::size_t i = 0; i < call->args.size() && i < pnames->size(); ++i) {
+                    const Expr& arg = *call->args[i];
+                    if (const auto* aid = std::get_if<IdentifierExpr>(&arg.node); aid && aid->name == (*pnames)[i]) {
+                        continue; // Don't clutter `foo(x: x)` when argument already matches parameter name!
+                    }
+                    if (arg.span.length > 0 && arg.span.start < src.content().size()) {
+                        const auto loc = src.locate(arg.span.start);
+                        hints.push_back(Hint{
+                            loc.line > 0 ? loc.line - 1 : 0,
+                            loc.column > 0 ? loc.column - 1 : 0,
+                            (*pnames)[i] + ": ",
+                            2
+                        });
+                    }
+                }
+            }
+            for (const auto& arg : call->args) self(self, *arg, env);
+        } else if (const auto* bin = std::get_if<BinaryExpr>(&e.node)) {
+            self(self, *bin->left, env);
+            self(self, *bin->right, env);
+        } else if (const auto* blk = std::get_if<BlockExpr>(&e.node)) {
+            for (const auto& s : blk->statements) {
+                if (const auto* es = std::get_if<ExprStmt>(&s->node)) self(self, *es->expr, env);
+            }
+            if (blk->tail_expr) self(self, *blk->tail_expr, env);
+        } else if (const auto* ife = std::get_if<IfExpr>(&e.node)) {
+            self(self, *ife->condition, env);
+            for (const auto& s : ife->then_branch.statements) {
+                if (const auto* es = std::get_if<ExprStmt>(&s->node)) self(self, *es->expr, env);
+            }
+            if (ife->then_branch.tail_expr) self(self, *ife->then_branch.tail_expr, env);
+        }
+    };
+
+    auto visit_block = [&](auto&& self_blk, const BlockExpr& blk, std::unordered_map<std::string, std::string> env) -> void {
+        for (const auto& s : blk.statements) {
+            if (const auto* v = std::get_if<VarDeclStmt>(&s->node)) {
+                if (v->initializer) visit_expr(visit_expr, *v->initializer, env);
+                if (v->type) {
+                    env[v->name] = type_expr_base_name(*v->type);
+                } else if (v->initializer) {
+                    const std::string inferred = infer_rich_type(*v->initializer, env);
+                    if (!inferred.empty() && inferred != "void") {
+                        env[v->name] = inferred;
+                        // Locate exact end of `v->name` on the declaration line
+                        if (s->span.start < src.content().size()) {
+                            const auto loc = src.locate(s->span.start);
+                            const std::string_view ltxt = src.line_text(loc.line);
+                            const std::size_t name_pos = ltxt.find(v->name, loc.column > 0 ? loc.column - 1 : 0);
+                            if (name_pos != std::string_view::npos) {
+                                hints.push_back(Hint{
+                                    loc.line > 0 ? loc.line - 1 : 0,
+                                    name_pos + v->name.size(),
+                                    ": " + inferred,
+                                    1
+                                });
+                            }
+                        }
+                    }
+                }
+            } else if (const auto* es = std::get_if<ExprStmt>(&s->node)) {
+                visit_expr(visit_expr, *es->expr, env);
+            } else if (const auto* ret = std::get_if<ReturnStmt>(&s->node)) {
+                if (ret->value) visit_expr(visit_expr, *ret->value, env);
+            } else if (const auto* wh = std::get_if<WhileStmt>(&s->node)) {
+                visit_expr(visit_expr, *wh->condition, env);
+                self_blk(self_blk, wh->body, env);
+            } else if (const auto* fs = std::get_if<ForStmt>(&s->node)) {
+                visit_expr(visit_expr, *fs->iterable, env);
+                auto inner = env;
+                inner[fs->var_name] = "int";
+                self_blk(self_blk, fs->body, std::move(inner));
+            }
+        }
+        if (blk.tail_expr) visit_expr(visit_expr, *blk.tail_expr, env);
+    };
+
+    // Parse only the main document's statements so we only emit hints inside `uri` (not imported files)
+    DiagnosticEngine main_diag;
+    Lexer main_lex(src, main_diag);
+    Parser main_parser(src, main_lex.tokenize(), main_diag);
+    const Program main_prog = main_parser.parse_program();
+
+    std::unordered_map<std::string, std::string> global_env;
+    for (const auto& stmt : main_prog.statements) {
+        if (const auto* v = std::get_if<VarDeclStmt>(&stmt->node)) {
+            if (v->type) global_env[v->name] = type_expr_base_name(*v->type);
+            else if (v->initializer) {
+                const std::string t = infer_rich_type(*v->initializer, global_env);
+                if (!t.empty()) global_env[v->name] = t;
+            }
+        } else if (const auto* f = std::get_if<FuncDeclStmt>(&stmt->node)) {
+            auto env = global_env;
+            for (const auto& p : f->params) {
+                if (p.type) env[p.name] = type_expr_base_name(*p.type);
+            }
+            visit_block(visit_block, f->body, std::move(env));
+        } else if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node)) {
+            for (const auto& m : td->methods) {
+                auto env = global_env;
+                env["self"] = td->name;
+                for (const auto& p : m.params) {
+                    if (p.type) env[p.name] = type_expr_base_name(*p.type);
+                }
+                visit_block(visit_block, m.body, std::move(env));
+            }
+        }
+    }
+
+    std::string out = "[";
+    for (std::size_t i = 0; i < hints.size(); ++i) {
+        if (i > 0) out += ",";
+        out += std::format(
+            "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":{},\"kind\":{},\"paddingLeft\":false,\"paddingRight\":false}}",
+            hints[i].line, hints[i].col, json_escape(hints[i].label), hints[i].kind
+        );
+    }
+    out += "]";
+    return out;
+}
+
+std::string LspServer::build_code_actions_json(
+    const std::string& uri,
+    std::size_t start_line,
+    std::size_t end_line
+) {
+    auto it = documents_.find(uri);
+    if (it == documents_.end()) return "[]";
+
+    const AnalyzedDoc doc = analyze_document(uri, it->second, /*run_typecheck=*/true);
+    const SourceFile& src = *doc.main_source;
+
+    std::string actions = "[";
+    bool first = true;
+    auto add_action = [&](std::string_view title, std::size_t s_line, std::size_t s_col, std::size_t e_line, std::size_t e_col, std::string_view new_text) {
+        if (!first) actions += ",";
+        first = false;
+        actions += std::format(
+            "{{\"title\":{},\"kind\":\"quickfix\",\"edit\":{{\"changes\":{{{}:["
+            "{{\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}},\"newText\":{}}}"
+            "]}}}}}}",
+            json_escape(title), json_escape(uri), s_line, s_col, e_line, e_col, json_escape(new_text)
+        );
+    };
+
+    auto find_enclosing_func_line = [&](std::size_t one_based_line) -> std::optional<std::size_t> {
+        for (std::size_t ln = one_based_line; ln >= 1; --ln) {
+            const std::string_view txt = src.line_text(ln);
+            if (txt.find("func ") != std::string_view::npos) {
+                return ln;
+            }
+        }
+        return std::nullopt;
+    };
+
+    auto insert_effect_on_func = [&](std::size_t one_based_line, std::string_view effect_tag) {
+        const std::string_view txt = src.line_text(one_based_line);
+        if (txt.find(effect_tag) != std::string_view::npos) return;
+        std::size_t ins_col = txt.find("->");
+        if (ins_col == std::string_view::npos) ins_col = txt.find('{');
+        if (ins_col == std::string_view::npos) {
+            ins_col = txt.size();
+            while (ins_col > 0 && (txt[ins_col - 1] == ' ' || txt[ins_col - 1] == '\r')) --ins_col;
+        } else {
+            while (ins_col > 0 && txt[ins_col - 1] == ' ') --ins_col;
+        }
+        add_action(
+            std::format("Add {} effect to enclosing function", effect_tag),
+            one_based_line - 1, ins_col, one_based_line - 1, ins_col,
+            std::format(" {}", effect_tag)
+        );
+    };
+
+    for (const auto& d : doc.diag.diagnostics()) {
+        const auto d_start = src.locate(d.span.start);
+        const auto d_end = src.locate(d.span.end());
+        const std::size_t dl0 = d_start.line > 0 ? d_start.line - 1 : 0;
+        const std::size_t dl1 = d_end.line > 0 ? d_end.line - 1 : 0;
+        if (dl1 < start_line || dl0 > end_line) continue;
+
+        // Quick Fix 1: `var` never mutated -> change `var` to `let`
+        if (d.message.find("declared `var` but never mutated") != std::string::npos) {
+            const std::string_view ltxt = src.line_text(d_start.line);
+            if (const std::size_t vpos = ltxt.find("var "); vpos != std::string_view::npos) {
+                add_action("Change 'var' to 'let'", dl0, vpos, dl0, vpos + 3, "let");
+            }
+        }
+
+        // Quick Fix 2: unused variable `x` -> prefix with `_`
+        if (d.message.starts_with("unused variable `")) {
+            const std::size_t q1 = d.message.find('`');
+            const std::size_t q2 = d.message.find('`', q1 + 1);
+            if (q1 != std::string::npos && q2 != std::string::npos) {
+                const std::string vname = d.message.substr(q1 + 1, q2 - q1 - 1);
+                const std::string_view ltxt = src.line_text(d_start.line);
+                if (const std::size_t pos = ltxt.find(vname, d_start.column > 0 ? d_start.column - 1 : 0);
+                    pos != std::string_view::npos) {
+                    add_action(
+                        std::format("Prefix unused variable '{}' with '_'", vname),
+                        dl0, pos, dl0, pos, "_"
+                    );
+                }
+            }
+        }
+
+        // Quick Fix 3: missing `<decides>` on enclosing function
+        if (d.hint.find("<decides>") != std::string::npos || d.message.find("`<decides>`") != std::string::npos) {
+            if (auto fln = find_enclosing_func_line(d_start.line)) {
+                insert_effect_on_func(*fln, "<decides>");
+            }
+        }
+
+        // Quick Fix 4: missing `<suspends>` on enclosing function
+        if (d.hint.find("<suspends>") != std::string::npos || d.message.find("`<suspends>`") != std::string::npos) {
+            if (auto fln = find_enclosing_func_line(d_start.line)) {
+                insert_effect_on_func(*fln, "<suspends>");
+            }
+        }
+
+        // Quick Fix 5: non-exhaustive `match` missing variant `Enum::Variant`
+        if (const std::size_t mp = d.message.find("missing variant `"); mp != std::string::npos) {
+            const std::size_t q1 = mp + 17;
+            const std::size_t q2 = d.message.find('`', q1);
+            if (q2 != std::string::npos) {
+                const std::string variant = d.message.substr(q1, q2 - q1);
+                const std::string_view end_txt = src.line_text(d_end.line);
+                const std::size_t brace_col = end_txt.rfind('}');
+                if (brace_col != std::string_view::npos) {
+                    std::string indent;
+                    for (char c : end_txt) {
+                        if (c == ' ' || c == '\t') indent.push_back(c);
+                        else break;
+                    }
+                    add_action(
+                        std::format("Add missing match arm '{}'", variant),
+                        dl1, brace_col, dl1, brace_col,
+                        std::format("    {} => 0,\n{}", variant, indent)
+                    );
+                }
+            }
+        }
+    }
+
+    actions += "]";
+    return actions;
+}
+
 void LspServer::handle_message(const std::string& json) {
     const auto method = extract_json_string(json, "method");
     const auto id = extract_json_id(json);
@@ -1193,6 +1517,8 @@ void LspServer::handle_message(const std::string& json) {
             "\"referencesProvider\":true,"
             "\"documentSymbolProvider\":true,"
             "\"documentFormattingProvider\":true,"
+            "\"inlayHintProvider\":true,"
+            "\"codeActionProvider\":true,"
             "\"renameProvider\":true,"
             "\"signatureHelpProvider\":{{\"triggerCharacters\":[\"(\",\",\"]}},"
             "\"completionProvider\":{{\"triggerCharacters\":[\".\",\":\",\"@\",\"<\"]}}"
@@ -1298,6 +1624,31 @@ void LspServer::handle_message(const std::string& json) {
         const auto ch = extract_json_uint(json, "character").value_or(0);
         const auto new_name = extract_json_string(json, "newName").value_or("");
         send_message(std::format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", *id, build_rename_json(uri, line, ch, new_name)));
+        return;
+    }
+
+    if (*method == "textDocument/inlayHint" && id) {
+        const auto uri = extract_json_string(json, "uri").value_or("");
+        send_message(std::format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", *id, build_inlay_hints_json(uri)));
+        return;
+    }
+
+    if (*method == "textDocument/codeAction" && id) {
+        const auto uri = extract_json_string(json, "uri").value_or("");
+        // Extract start/end line from `"range":{"start":{"line":...},"end":{"line":...}}`
+        std::size_t s_line = 0;
+        std::size_t e_line = 0;
+        if (const std::size_t rpos = json.find("\"range\""); rpos != std::string::npos) {
+            if (const std::size_t spos = json.find("\"start\"", rpos); spos != std::string::npos) {
+                s_line = extract_json_uint(json.substr(spos), "line").value_or(0);
+            }
+            if (const std::size_t epos = json.find("\"end\"", rpos); epos != std::string::npos) {
+                e_line = extract_json_uint(json.substr(epos), "line").value_or(s_line);
+            } else {
+                e_line = s_line;
+            }
+        }
+        send_message(std::format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", *id, build_code_actions_json(uri, s_line, e_line)));
         return;
     }
 

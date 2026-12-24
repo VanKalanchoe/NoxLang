@@ -161,6 +161,10 @@ private:
     struct VarSymbol {
         Type type;
         bool is_mutable = false;
+        bool track_unused = false;
+        bool used = false;
+        bool mutated = false;
+        SourceSpan decl_span{};
     };
 
     struct Scope {
@@ -168,9 +172,16 @@ private:
     };
 
     void push_scope();
-    void pop_scope();
-    void define_var(const std::string& name, Type type, bool is_mutable);
+    void pop_scope(DiagnosticEngine* diag = nullptr);
+    void define_var(
+        const std::string& name,
+        Type type,
+        bool is_mutable,
+        SourceSpan decl_span = {},
+        bool track_unused = false
+    );
     [[nodiscard]] const VarSymbol* lookup_var(const std::string& name) const;
+    [[nodiscard]] VarSymbol* lookup_var_mut(const std::string& name);
 
     [[nodiscard]] Type resolve_type_name(std::string_view name, SourceSpan span, DiagnosticEngine* diag) const;
     [[nodiscard]] Type resolve_type_expr(const TypeExpr& type_expr, DiagnosticEngine& diag);

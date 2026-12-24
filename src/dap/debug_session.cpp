@@ -410,14 +410,29 @@ void DebugSession::set_breakpoints(std::vector<BreakpointSpec> specs) {
     breakpoints_.clear();
     for (auto& bp : specs) {
         if (bp.line > 0) {
-            breakpoints_[bp.line] = std::move(bp.condition);
+            breakpoints_[bp.line] = BreakpointEntry{
+                .condition = std::move(bp.condition),
+                .hit_condition = std::move(bp.hit_condition),
+                .log_message = std::move(bp.log_message),
+                .hits = 0,
+            };
         }
     }
 }
 
-void DebugSession::set_breakpoint(std::size_t line, std::string condition) {
+void DebugSession::set_breakpoint(
+    std::size_t line,
+    std::string condition,
+    std::string hit_condition,
+    std::string log_message
+) {
     if (line > 0) {
-        breakpoints_[line] = std::move(condition);
+        breakpoints_[line] = BreakpointEntry{
+            .condition = std::move(condition),
+            .hit_condition = std::move(hit_condition),
+            .log_message = std::move(log_message),
+            .hits = 0,
+        };
     }
 }
 
@@ -552,6 +567,63 @@ bool DebugSession::evaluate_condition(std::string_view condition, const DebugSta
     return result;
 }
 
+bool DebugSession::matches_hit_condition(std::string_view hit_cond, std::size_t hit_count) const noexcept {
+    while (!hit_cond.empty() && hit_cond.front() == ' ') hit_cond.remove_prefix(1);
+    while (!hit_cond.empty() && hit_cond.back() == ' ') hit_cond.remove_suffix(1);
+    if (hit_cond.empty()) return true;
+
+    enum class Op { Eq, Ge, Gt, Mod };
+    Op op = Op::Eq;
+    if (hit_cond.starts_with(">=")) { op = Op::Ge; hit_cond.remove_prefix(2); }
+    else if (hit_cond.starts_with("==")) { op = Op::Eq; hit_cond.remove_prefix(2); }
+    else if (hit_cond.starts_with(">")) { op = Op::Gt; hit_cond.remove_prefix(1); }
+    else if (hit_cond.starts_with("%")) { op = Op::Mod; hit_cond.remove_prefix(1); }
+    while (!hit_cond.empty() && hit_cond.front() == ' ') hit_cond.remove_prefix(1);
+
+    std::size_t n = 0;
+    if (hit_cond.empty()) return true;
+    for (char c : hit_cond) {
+        if (c < '0' || c > '9') return true;
+        n = n * 10 + static_cast<std::size_t>(c - '0');
+    }
+    if (n == 0) return true;
+    switch (op) {
+        case Op::Eq:  return hit_count == n;
+        case Op::Ge:  return hit_count >= n;
+        case Op::Gt:  return hit_count > n;
+        case Op::Mod: return (hit_count % n) == 0;
+    }
+    return true;
+}
+
+std::string DebugSession::format_log_message(std::string_view tmpl, const DebugState& state) const {
+    const DebugState* prev = current_state_;
+    const_cast<DebugSession*>(this)->current_state_ = &state;
+
+    std::string out;
+    out.reserve(tmpl.size() + 16);
+    std::size_t i = 0;
+    while (i < tmpl.size()) {
+        if (tmpl[i] == '{') {
+            const std::size_t close = tmpl.find('}', i + 1);
+            if (close != std::string_view::npos) {
+                const std::string_view expr = tmpl.substr(i + 1, close - i - 1);
+                if (auto val = evaluate(expr, 0)) {
+                    out += val->value;
+                } else {
+                    out += "{error: " + val.error() + "}";
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push_back(tmpl[i++]);
+    }
+
+    const_cast<DebugSession*>(this)->current_state_ = prev;
+    return out;
+}
+
 bool DebugSession::on_vm_step(const DebugState& state) {
     if (aborted_) return false;
 
@@ -563,19 +635,33 @@ bool DebugSession::on_vm_step(const DebugState& state) {
         reason = "pause";
         pause_requested_ = false;
     } else if (auto bp = breakpoints_.find(state.line); bp != breakpoints_.end()) {
-        if (evaluate_condition(bp->second, state)) {
-            should_stop = true;
-            reason = "breakpoint";
+        if (evaluate_condition(bp->second.condition, state)) {
+            ++bp->second.hits;
+            if (matches_hit_condition(bp->second.hit_condition, bp->second.hits)) {
+                if (!bp->second.log_message.empty()) {
+                    // Logpoint: interpolate `{expr}`, emit log, and continue WITHOUT pausing!
+                    if (log_handler_) {
+                        log_handler_(state.line, format_log_message(bp->second.log_message, state));
+                    }
+                } else {
+                    should_stop = true;
+                    reason = "breakpoint";
+                }
+            }
         }
-    } else if (mode_ == DebugRunMode::StepIn) {
-        should_stop = true;
-        reason = "step";
-    } else if (mode_ == DebugRunMode::StepOver && state.frame_depth <= step_target_depth_) {
-        should_stop = true;
-        reason = "step";
-    } else if (mode_ == DebugRunMode::StepOut && state.frame_depth <= step_target_depth_) {
-        should_stop = true;
-        reason = "step";
+    }
+
+    if (!should_stop) {
+        if (mode_ == DebugRunMode::StepIn) {
+            should_stop = true;
+            reason = "step";
+        } else if (mode_ == DebugRunMode::StepOver && state.frame_depth <= step_target_depth_) {
+            should_stop = true;
+            reason = "step";
+        } else if (mode_ == DebugRunMode::StepOut && state.frame_depth <= step_target_depth_) {
+            should_stop = true;
+            reason = "step";
+        }
     }
 
     if (!should_stop) return true;

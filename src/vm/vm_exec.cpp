@@ -21,8 +21,15 @@ constexpr std::size_t kMaxCallFrames = 512;
 #endif
 
 VM::StepOutcome VM::step_fiber(Fiber& fiber, std::size_t target_frame_depth) {
-    if (instruction_limit_ == 0 && !debug_hook_) [[likely]] {
+    if (instruction_limit_ == 0 && !debug_hook_ && !profiling_enabled_) [[likely]] {
         return step_fiber_impl<false>(fiber, target_frame_depth);
+    }
+    if (profiling_enabled_) [[unlikely]] {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto out = step_fiber_impl<true>(fiber, target_frame_depth);
+        const auto t1 = std::chrono::steady_clock::now();
+        prof_total_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return out;
     }
     return step_fiber_impl<true>(fiber, target_frame_depth);
 }
@@ -52,7 +59,57 @@ VM::StepOutcome VM::step_fiber_impl(Fiber& fiber, std::size_t target_frame_depth
     const VMValue* fconsts        = nullptr;
     InlineCacheEntry* ic          = nullptr;
 
-    auto load_frame = [&]() noexcept {
+    struct ProfFrame {
+        const CompiledFunction* fn = nullptr;
+        std::chrono::steady_clock::time_point start{};
+        double child_ms = 0.0;
+    };
+    std::vector<ProfFrame> prof_stack;
+
+    auto sync_profiler_frames = [&](std::size_t desired_depth) {
+        if (!profiling_enabled_) return;
+        const std::size_t rel_desired = (desired_depth > target_frame_depth) ? (desired_depth - target_frame_depth) : 0;
+        const auto now = std::chrono::steady_clock::now();
+        while (prof_stack.size() > rel_desired) {
+            ProfFrame top = prof_stack.back();
+            prof_stack.pop_back();
+            const double elapsed = std::chrono::duration<double, std::milli>(now - top.start).count();
+            const double self_ms = std::max(0.0, elapsed - top.child_ms);
+            if (top.fn) {
+                auto& st = prof_functions_[top.fn->name];
+                if (st.name.empty()) st.name = top.fn->name;
+                st.inclusive_ms += elapsed;
+                st.self_ms += self_ms;
+            }
+            if (!prof_stack.empty()) {
+                prof_stack.back().child_ms += elapsed;
+            }
+        }
+        while (prof_stack.size() < rel_desired && (target_frame_depth + prof_stack.size()) < fiber.frames.size()) {
+            const CompiledFunction* fn = fiber.frames[target_frame_depth + prof_stack.size()].function;
+            if (fn) {
+                auto& st = prof_functions_[fn->name];
+                if (st.name.empty()) st.name = fn->name;
+                ++st.calls;
+            }
+            prof_stack.push_back(ProfFrame{fn, now, 0.0});
+        }
+    };
+
+    struct ProfFlushGuard {
+        decltype(sync_profiler_frames)& flush;
+        ~ProfFlushGuard() {
+            if constexpr (Checked) {
+                flush(0);
+            }
+        }
+    } prof_flush_guard{sync_profiler_frames};
+    (void)prof_flush_guard;
+
+    auto load_frame = [&]() {
+        if constexpr (Checked) {
+            sync_profiler_frames(fiber.frames.size());
+        }
         frame   = &fiber.frames.back();
         chunk   = &frame->function->chunk;
         code    = chunk->code.data();
@@ -338,14 +395,13 @@ VM::StepOutcome VM::step_fiber_impl(Fiber& fiber, std::size_t target_frame_depth
 #define NOX_DISPATCH()                                                                \
     do {                                                                              \
         if constexpr (Checked) {                                                      \
-            if (instruction_limit_ > 0) [[unlikely]] {                                \
-                if (++instructions_executed_ > instruction_limit_) [[unlikely]] {     \
-                    op_ip = static_cast<std::size_t>(pc - code);                      \
-                    fail_err(                                                         \
-                        std::format("instruction budget ({}) exceeded", instruction_limit_), \
-                        "check for an infinite loop in your script"                   \
-                    );                                                                \
-                }                                                                     \
+            ++instructions_executed_;                                                 \
+            if (instruction_limit_ > 0 && instructions_executed_ > instruction_limit_) [[unlikely]] { \
+                op_ip = static_cast<std::size_t>(pc - code);                          \
+                fail_err(                                                             \
+                    std::format("instruction budget ({}) exceeded", instruction_limit_), \
+                    "check for an infinite loop in your script"                       \
+                );                                                                    \
             }                                                                         \
             op_ip = static_cast<std::size_t>(pc - code);                              \
             if (debug_hook_) [[unlikely]] { check_debug_hook(); }                     \
@@ -361,14 +417,13 @@ VM::StepOutcome VM::step_fiber_impl(Fiber& fiber, std::size_t target_frame_depth
 #else
     for (;;) {
         if constexpr (Checked) {
-            if (instruction_limit_ > 0) [[unlikely]] {
-                if (++instructions_executed_ > instruction_limit_) [[unlikely]] {
-                    op_ip = static_cast<std::size_t>(pc - code);
-                    fail_err(
-                        std::format("instruction budget ({}) exceeded", instruction_limit_),
-                        "check for an infinite loop in your script"
-                    );
-                }
+            ++instructions_executed_;
+            if (instruction_limit_ > 0 && instructions_executed_ > instruction_limit_) [[unlikely]] {
+                op_ip = static_cast<std::size_t>(pc - code);
+                fail_err(
+                    std::format("instruction budget ({}) exceeded", instruction_limit_),
+                    "check for an infinite loop in your script"
+                );
             }
             op_ip = static_cast<std::size_t>(pc - code);
             if (debug_hook_) [[unlikely]] { check_debug_hook(); }

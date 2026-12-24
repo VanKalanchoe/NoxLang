@@ -93,17 +93,57 @@ void TypeChecker::push_scope() {
     scopes_.emplace_back();
 }
 
-void TypeChecker::pop_scope() {
+void TypeChecker::pop_scope(DiagnosticEngine* diag) {
     if (scopes_.size() > 1) {
+        if (diag) {
+            for (const auto& [name, sym] : scopes_.back().vars) {
+                if (!sym.track_unused || name.empty() || name[0] == '_') continue;
+                if (!sym.used) {
+                    diag->warning(
+                        sym.decl_span,
+                        std::format("unused variable `{}`", name),
+                        std::format("prefix with `_{}` or remove it", name)
+                    );
+                } else if (sym.is_mutable && !sym.mutated) {
+                    diag->warning(
+                        sym.decl_span,
+                        std::format("variable `{}` is declared `var` but never mutated", name),
+                        "change `var` to `let`"
+                    );
+                }
+            }
+        }
         scopes_.pop_back();
     }
 }
 
-void TypeChecker::define_var(const std::string& name, Type type, bool is_mutable) {
-    scopes_.back().vars[name] = VarSymbol{.type = std::move(type), .is_mutable = is_mutable};
+void TypeChecker::define_var(
+    const std::string& name,
+    Type type,
+    bool is_mutable,
+    SourceSpan decl_span,
+    bool track_unused
+) {
+    scopes_.back().vars[name] = VarSymbol{
+        .type = std::move(type),
+        .is_mutable = is_mutable,
+        .track_unused = track_unused,
+        .used = false,
+        .mutated = false,
+        .decl_span = decl_span,
+    };
 }
 
 const TypeChecker::VarSymbol* TypeChecker::lookup_var(const std::string& name) const {
+    for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+        if (auto found = it->vars.find(name); found != it->vars.end()) {
+            return &found->second;
+        }
+    }
+    return nullptr;
+}
+
+TypeChecker::VarSymbol* TypeChecker::lookup_var_mut(const std::string& name) {
     for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
         if (auto found = it->vars.find(name); found != it->vars.end()) {
             return &found->second;
@@ -711,14 +751,36 @@ void TypeChecker::check_func_body(
 
 Type TypeChecker::check_block(const BlockExpr& block, DiagnosticEngine& diag) {
     push_scope();
+    bool terminated = false;
+    bool warned_unreachable = false;
     for (const auto& stmt : block.statements) {
+        if (terminated && !warned_unreachable) {
+            diag.warning(
+                stmt->span,
+                "unreachable statement",
+                "remove code after `return`, `break`, or `continue`"
+            );
+            warned_unreachable = true;
+        }
         check_stmt(*stmt, diag);
+        if (std::holds_alternative<ReturnStmt>(stmt->node) ||
+            std::holds_alternative<BreakStmt>(stmt->node) ||
+            std::holds_alternative<ContinueStmt>(stmt->node)) {
+            terminated = true;
+        }
     }
     Type result = Type::make_void();
     if (block.tail_expr) {
+        if (terminated && !warned_unreachable) {
+            diag.warning(
+                block.tail_expr->span,
+                "unreachable expression",
+                "remove code after `return`, `break`, or `continue`"
+            );
+        }
         result = check_expr(*block.tail_expr, diag);
     }
-    pop_scope();
+    pop_scope(&diag);
     return result;
 }
 
@@ -760,7 +822,13 @@ void TypeChecker::check_stmt(const Stmt& stmt, DiagnosticEngine& diag) {
                     );
                     var_type = Type::make_error();
                 }
-                define_var(s.name, std::move(var_type), s.is_mutable);
+                define_var(
+                    s.name,
+                    std::move(var_type),
+                    s.is_mutable,
+                    stmt.span,
+                    /*track_unused=*/(in_function_ && scopes_.size() > 1)
+                );
             },
             [&](const FuncDeclStmt& s) {
                 register_func_decl(s, diag);
@@ -961,7 +1029,8 @@ Type TypeChecker::check_expr(const Expr& expr, DiagnosticEngine& diag, bool allo
                 return Type::make_enum(e.enum_name);
             },
             [&](const IdentifierExpr& e) -> Type {
-                if (const auto* sym = lookup_var(e.name)) {
+                if (auto* sym = lookup_var_mut(e.name)) {
+                    sym->used = true;
                     return sym->type;
                 }
                 if (auto fit = functions_.find(e.name); fit != functions_.end()) {
@@ -1244,11 +1313,13 @@ Type TypeChecker::check_expr(const Expr& expr, DiagnosticEngine& diag, bool allo
                 Type target_type = Type::make_error();
 
                 if (const auto* ident = std::get_if<IdentifierExpr>(&e.target->node)) {
-                    const auto* sym = lookup_var(ident->name);
+                    auto* sym = lookup_var_mut(ident->name);
                     if (!sym) {
                         diag.error(e.target->span, std::format("cannot assign to undefined variable `{}`", ident->name));
                         return Type::make_error();
                     }
+                    sym->used = true;
+                    sym->mutated = true;
                     if (!sym->is_mutable) {
                         diag.error(
                             expr.span,
@@ -1258,6 +1329,11 @@ Type TypeChecker::check_expr(const Expr& expr, DiagnosticEngine& diag, bool allo
                     }
                     target_type = sym->type;
                 } else if (const auto* mem = std::get_if<MemberExpr>(&e.target->node)) {
+                    if (const auto* owner_id = std::get_if<IdentifierExpr>(&mem->object->node)) {
+                        if (auto* osym = lookup_var_mut(owner_id->name)) {
+                            osym->mutated = true;
+                        }
+                    }
                     Type obj_type = check_expr(*mem->object, diag);
                     if (obj_type.is_error()) {
                         return Type::make_error();
@@ -1299,6 +1375,11 @@ Type TypeChecker::check_expr(const Expr& expr, DiagnosticEngine& diag, bool allo
                     }
                     target_type = field.type;
                 } else if (const auto* idx = std::get_if<IndexExpr>(&e.target->node)) {
+                    if (const auto* owner_id = std::get_if<IdentifierExpr>(&idx->object->node)) {
+                        if (auto* osym = lookup_var_mut(owner_id->name)) {
+                            osym->mutated = true;
+                        }
+                    }
                     Type obj_t = check_expr(*idx->object, diag);
                     Type idx_t = check_expr(*idx->index, diag);
                     if (obj_t.kind == TypeKind::List) {
@@ -1785,6 +1866,16 @@ Type TypeChecker::check_call(
         }
 
         // Standard method call: `obj.method(args...)`
+        if (const auto* recv_id = std::get_if<IdentifierExpr>(&outer_mem->object->node)) {
+            if (auto* rsym = lookup_var_mut(recv_id->name)) {
+                if (outer_mem->member == "push" || outer_mem->member == "pop" ||
+                    outer_mem->member == "remove_at" || outer_mem->member == "clear" ||
+                    outer_mem->member == "set" || outer_mem->member == "remove" ||
+                    rsym->type.kind == TypeKind::Class) {
+                    rsym->mutated = true;
+                }
+            }
+        }
         Type receiver = check_expr(*outer_mem->object, diag);
         if (receiver.is_error()) {
             return Type::make_error();
