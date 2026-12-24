@@ -11,6 +11,20 @@ let nextRequestId = 1;
 const pendingRequests = new Map();
 let readBuffer = Buffer.alloc(0);
 let diagnosticCollection = null;
+let outputChannel = null;
+const changeDebounceTimers = new Map();
+
+function flushDocumentChange(doc) {
+  const key = doc.uri.toString();
+  if (changeDebounceTimers.has(key)) {
+    clearTimeout(changeDebounceTimers.get(key));
+    changeDebounceTimers.delete(key);
+  }
+  sendNotification("textDocument/didChange", {
+    textDocument: { uri: key, version: doc.version },
+    contentChanges: [{ text: doc.getText() }]
+  });
+}
 
 function resolveExecutable() {
   const cfg = vscode.workspace.getConfiguration("noxlang");
@@ -57,9 +71,21 @@ function sendRaw(obj) {
 }
 
 function sendRequest(method, params) {
+  if (!lspProcess || !lspProcess.stdin.writable) {
+    return Promise.resolve(null);
+  }
   const id = nextRequestId++;
   return new Promise((resolve) => {
-    pendingRequests.set(id, resolve);
+    const timer = setTimeout(() => {
+      if (pendingRequests.has(id)) {
+        pendingRequests.delete(id);
+        resolve(null);
+      }
+    }, 5000);
+    pendingRequests.set(id, (result) => {
+      clearTimeout(timer);
+      resolve(result);
+    });
     sendRaw({ jsonrpc: "2.0", id, method, params });
   });
 }
@@ -121,7 +147,8 @@ function onStdoutData(chunk) {
 
 function activate(context) {
   diagnosticCollection = vscode.languages.createDiagnosticCollection("noxlang");
-  context.subscriptions.push(diagnosticCollection);
+  outputChannel = vscode.window.createOutputChannel("NoxLang");
+  context.subscriptions.push(diagnosticCollection, outputChannel);
 
   let exe = resolveExecutable();
   // On Windows, copy noxlang.exe to a temp file before spawning so VS Code never locks build\noxlang.exe during C++ rebuilds!
@@ -134,8 +161,17 @@ function activate(context) {
       tempLspExe = null;
     }
   }
+  outputChannel.appendLine(`Starting NoxLang LSP: ${exe} lsp`);
   lspProcess = spawn(exe, ["lsp"], { stdio: ["pipe", "pipe", "pipe"] });
   lspProcess.stdout.on("data", onStdoutData);
+  lspProcess.stderr.on("data", (chunk) => {
+    if (outputChannel) outputChannel.append(chunk.toString("utf8"));
+  });
+  lspProcess.on("exit", (code) => {
+    if (outputChannel) outputChannel.appendLine(`NoxLang LSP exited with code ${code}`);
+    for (const [, resolve] of pendingRequests) resolve(null);
+    pendingRequests.clear();
+  });
   lspProcess.on("error", (err) => {
     vscode.window.showWarningMessage(`NoxLang LSP could not start (${exe}): ${err.message}`);
   });
@@ -161,19 +197,37 @@ function activate(context) {
     }),
     vscode.workspace.onDidChangeTextDocument((e) => {
       if (e.document.languageId === "noxl") {
-        sendNotification("textDocument/didChange", {
-          textDocument: { uri: e.document.uri.toString(), version: e.document.version },
-          contentChanges: [{ text: e.document.getText() }]
-        });
+        // Debounce diagnostics by 450ms so red squiggles wait until you finish typing / picking autocomplete
+        const doc = e.document;
+        const key = doc.uri.toString();
+        if (changeDebounceTimers.has(key)) {
+          clearTimeout(changeDebounceTimers.get(key));
+        }
+        changeDebounceTimers.set(
+          key,
+          setTimeout(() => {
+            changeDebounceTimers.delete(key);
+            sendNotification("textDocument/didChange", {
+              textDocument: { uri: key, version: doc.version },
+              contentChanges: [{ text: doc.getText() }]
+            });
+          }, 450)
+        );
       }
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       if (doc.languageId === "noxl") {
-        sendNotification("textDocument/didClose", { textDocument: { uri: doc.uri.toString() } });
+        const key = doc.uri.toString();
+        if (changeDebounceTimers.has(key)) {
+          clearTimeout(changeDebounceTimers.get(key));
+          changeDebounceTimers.delete(key);
+        }
+        sendNotification("textDocument/didClose", { textDocument: { uri: key } });
       }
     }),
     vscode.languages.registerHoverProvider("noxl", {
       async provideHover(doc, pos) {
+        flushDocumentChange(doc);
         const res = await sendRequest("textDocument/hover", {
           textDocument: { uri: doc.uri.toString() },
           position: { line: pos.line, character: pos.character }
@@ -184,6 +238,7 @@ function activate(context) {
     }),
     vscode.languages.registerDefinitionProvider("noxl", {
       async provideDefinition(doc, pos) {
+        flushDocumentChange(doc);
         const res = await sendRequest("textDocument/definition", {
           textDocument: { uri: doc.uri.toString() },
           position: { line: pos.line, character: pos.character }
@@ -200,6 +255,7 @@ function activate(context) {
     }),
     vscode.languages.registerReferenceProvider("noxl", {
       async provideReferences(doc, pos) {
+        flushDocumentChange(doc);
         const res = await sendRequest("textDocument/references", {
           textDocument: { uri: doc.uri.toString() },
           position: { line: pos.line, character: pos.character },
@@ -231,9 +287,11 @@ function activate(context) {
       "noxl",
       {
         async provideCompletionItems(doc, pos) {
+          // Send live buffer directly in completion params without triggering premature diagnostics!
           const res = await sendRequest("textDocument/completion", {
             textDocument: { uri: doc.uri.toString() },
-            position: { line: pos.line, character: pos.character }
+            position: { line: pos.line, character: pos.character },
+            text: doc.getText()
           });
           return (res || []).map((it) => {
             const ci = new vscode.CompletionItem(it.label, it.kind);
@@ -246,16 +304,88 @@ function activate(context) {
     ),
     vscode.languages.registerDocumentFormattingEditProvider("noxl", {
       async provideDocumentFormattingEdits(doc) {
+        flushDocumentChange(doc);
         const res = await sendRequest("textDocument/formatting", {
           textDocument: { uri: doc.uri.toString() },
           options: { tabSize: 4, insertSpaces: true }
         });
-        return (res || []).map((e) => {
-          const r = new vscode.Range(e.range.start.line, e.range.start.character, e.range.end.line, e.range.end.character);
-          return vscode.TextEdit.replace(r, e.newText);
-        });
+        if (!res || res.length === 0) return [];
+        const fullRange = new vscode.Range(
+          0,
+          0,
+          doc.lineCount - 1,
+          doc.lineAt(doc.lineCount - 1).text.length
+        );
+        return [vscode.TextEdit.replace(fullRange, res[0].newText)];
       }
     }),
+    // Auto-format on Enter (`\n`) and `}`: automatically moves `{` onto its own next line (Allman style)
+    vscode.languages.registerOnTypeFormattingEditProvider(
+      "noxl",
+      {
+        provideOnTypeFormattingEdits(doc, pos, ch) {
+          if (ch === "\n" && pos.line > 0) {
+            const prevLine = doc.lineAt(pos.line - 1);
+            const prevText = prevLine.text;
+            // Match code ending with `{` (not standalone `{`, not comment, not `map {`)
+            const trimmed = prevText.trim();
+            if (
+              trimmed.length > 1 &&
+              trimmed.endsWith("{") &&
+              !trimmed.startsWith("//") &&
+              !trimmed.startsWith("/*") &&
+              !/\bmap\s*\{$/.test(trimmed)
+            ) {
+              // Ensure `{` is not balanced with `}` on the same line
+              let opens = 0;
+              let inStr = false;
+              for (let i = 0; i < prevText.length; i++) {
+                const c = prevText[i];
+                if (inStr) {
+                  if (c === "\\") i++;
+                  else if (c === '"') inStr = false;
+                } else if (c === '"') {
+                  inStr = true;
+                } else if (c === "/" && prevText[i + 1] === "/") {
+                  break;
+                } else if (c === "{") {
+                  opens++;
+                } else if (c === "}") {
+                  opens--;
+                }
+              }
+              if (opens > 0) {
+                const baseIndent = prevText.match(/^\s*/)[0];
+                const braceIdx = prevText.lastIndexOf("{");
+                const header = prevText.slice(0, braceIdx).replace(/\s+$/, "");
+                const curLine = doc.lineAt(pos.line);
+                const curText = curLine.text;
+                const edits = [];
+                // Replace `header {` on prevLine with `header\n<baseIndent>{`
+                edits.push(
+                  vscode.TextEdit.replace(prevLine.range, `${header}\n${baseIndent}{`)
+                );
+                // If auto-closing `}` is on the current line (`    }`), keep body line indented +4 and `}` on next line
+                const curTrimmed = curText.trim();
+                if (curTrimmed === "}") {
+                  edits.push(
+                    vscode.TextEdit.replace(curLine.range, `${baseIndent}    \n${baseIndent}}`)
+                  );
+                } else if (curTrimmed.length === 0) {
+                  edits.push(
+                    vscode.TextEdit.replace(curLine.range, `${baseIndent}    `)
+                  );
+                }
+                return edits;
+              }
+            }
+          }
+          return [];
+        }
+      },
+      "\n",
+      "}"
+    ),
     vscode.languages.registerSignatureHelpProvider(
       "noxl",
       {
@@ -296,6 +426,101 @@ function activate(context) {
         }
         return edit;
       }
+    }),
+    // Zero-config F5 debugging: pressing F5 on ANY .noxl file works immediately without a launch.json!
+    vscode.debug.registerDebugConfigurationProvider("noxlang", {
+      provideDebugConfigurations() {
+        return [
+          {
+            type: "noxlang",
+            request: "launch",
+            name: "Debug Current .noxl File",
+            program: "${file}"
+          }
+        ];
+      },
+      resolveDebugConfiguration(folder, config) {
+        const editor = vscode.window.activeTextEditor;
+        if (!config.type && !config.request && !config.name) {
+          if (editor && editor.document.languageId === "noxl") {
+            config.type = "noxlang";
+            config.name = "Debug Current .noxl File";
+            config.request = "launch";
+            config.program = editor.document.uri.fsPath;
+          }
+        }
+        if ((!config.program || config.program === "${file}") && editor && editor.document.languageId === "noxl") {
+          config.program = editor.document.uri.fsPath;
+        }
+        if (!config.program) {
+          vscode.window.showErrorMessage("Open a .noxl file before starting the NoxLang debugger.");
+          return undefined;
+        }
+        return config;
+      }
+    }),
+    vscode.commands.registerCommand("noxlang.debugCurrentFile", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== "noxl") {
+        vscode.window.showWarningMessage("Open a .noxl file first.");
+        return;
+      }
+      await editor.document.save();
+      await vscode.debug.startDebugging(undefined, {
+        type: "noxlang",
+        request: "launch",
+        name: "Debug Current .noxl File",
+        program: editor.document.uri.fsPath
+      });
+    }),
+    vscode.commands.registerCommand("noxlang.debugCurrentFileStopOnEntry", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== "noxl") {
+        vscode.window.showWarningMessage("Open a .noxl file first.");
+        return;
+      }
+      await editor.document.save();
+      await vscode.debug.startDebugging(undefined, {
+        type: "noxlang",
+        request: "launch",
+        name: "Step Into Current .noxl File",
+        program: editor.document.uri.fsPath,
+        stopOnEntry: true
+      });
+    }),
+    vscode.commands.registerCommand("noxlang.runCurrentFile", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor || editor.document.languageId !== "noxl") {
+        vscode.window.showWarningMessage("Open a .noxl file first.");
+        return;
+      }
+      await editor.document.save();
+      const exePath = resolveExecutable();
+      const filePath = editor.document.uri.fsPath;
+      // Run directly via a Pseudoterminal (works with NO workspace folder open AND independent of Git Bash / PowerShell / cmd!)
+      const writeEmitter = new vscode.EventEmitter();
+      const pty = {
+        onDidWrite: writeEmitter.event,
+        open: () => {
+          writeEmitter.fire(`\x1b[36m> noxlang run "${path.basename(filePath)}"\x1b[0m\r\n`);
+          const child = spawn(exePath, ["run", filePath], { cwd: path.dirname(filePath) });
+          const emitText = (buf) => writeEmitter.fire(buf.toString("utf8").replace(/\r?\n/g, "\r\n"));
+          child.stdout.on("data", emitText);
+          child.stderr.on("data", (buf) => writeEmitter.fire(`\x1b[31m${buf.toString("utf8").replace(/\r?\n/g, "\r\n")}\x1b[0m`));
+          child.on("error", (err) => {
+            writeEmitter.fire(`\x1b[31mFailed to start ${exePath}: ${err.message}\x1b[0m\r\n`);
+          });
+          child.on("close", (code) => {
+            const color = code === 0 ? "32" : "31";
+            writeEmitter.fire(`\r\n\x1b[${color}m[Exited with code ${code}]\x1b[0m\r\n`);
+          });
+        },
+        close: () => {}
+      };
+      const existing = vscode.window.terminals.find((t) => t.name === "NoxLang Run");
+      if (existing) existing.dispose();
+      const term = vscode.window.createTerminal({ name: "NoxLang Run", pty });
+      term.show(true);
     }),
     vscode.debug.registerDebugAdapterDescriptorFactory("noxlang", {
       createDebugAdapterDescriptor() {

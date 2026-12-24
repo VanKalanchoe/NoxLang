@@ -1,25 +1,30 @@
 // NoxLang v0.2 Showcase: Verse-style string interpolation, Maps with failable
 // `<decides>` lookups, Interfaces with compile-time conformance, and Math stdlib!
 
-interface Damageable {
+interface Damageable
+{
     func take_damage(amount: float)
     func get_health() -> float
 }
 
-component Hero : Damageable {
+component Hero : Damageable
+{
     @export var name: string = "Aria"
     @export var health: float = 100.0
     var inventory: [string]int = map { "potion" => 2, "arrow" => 10 }
 
-    func take_damage(amount: float) {
+    func take_damage(amount: float)
+    {
         self.health = clamp(self.health - amount, 0.0, 100.0)
     }
 
-    func get_health() -> float {
+    func get_health() -> float
+    {
         self.health
     }
 
-    func use_item(item: string) <decides> -> int {
+    func use_item(item: string) <decides> -> int
+    {
         let count = self.inventory.get(item)?
         (count > 0)?
         self.inventory[item] = count - 1
@@ -27,24 +32,29 @@ component Hero : Damageable {
     }
 }
 
-component Crate : Damageable {
+component Crate : Damageable
+{
     var durability: float = 40.0
 
-    func take_damage(amount: float) {
+    func take_damage(amount: float)
+    {
         self.durability = clamp(self.durability - amount, 0.0, 40.0)
     }
 
-    func get_health() -> float {
+    func get_health() -> float
+    {
         self.durability
     }
 }
 
-func deal_hit(label: string, target: Damageable, dmg: float) {
+func deal_hit(label: string, target: Damageable, dmg: float)
+{
     target.take_damage(dmg)
     print("{label} took {dmg} dmg -> HP: {target.get_health()}")
 }
 
-func main() {
+func main()
+{
     let hero = Hero("Aria")
     let crate = Crate()
 
@@ -53,12 +63,16 @@ func main() {
     deal_hit("Crate", crate, 15.0)
 
     // Verse-style failable map lookups (`if let` + `<decides>`)
-    if let rem = hero.use_item("potion") {
+    if let rem = hero.use_item("potion")
+    {
         print("Used potion! Remaining: {rem}")
     }
-    if let rem = hero.use_item("elixir") {
+    if let rem = hero.use_item("elixir")
+    {
         print("Used elixir! Remaining: {rem}")
-    } else {
+    }
+    else
+    {
         print("No elixir in inventory (has arrow: {hero.inventory.has(\"arrow\")})")
     }
 

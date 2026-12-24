@@ -34,6 +34,14 @@
           "beginCaptures": { "0": { "name": "punctuation.section.embedded.begin.noxl" } },
           "endCaptures": { "0": { "name": "punctuation.section.embedded.end.noxl" } },
           "patterns": [
+            {
+              "name": "string.quoted.double.noxl",
+              "begin": "\\\\\"",
+              "end": "\\\\\"",
+              "patterns": [
+                { "name": "constant.character.escape.noxl", "match": "\\\\\\\\." }
+              ]
+            },
             { "include": "$self" }
           ]
         }
@@ -51,21 +59,21 @@
       "patterns": [
         {
           "name": "keyword.control.noxl",
-          "match": "\\b(if|else|match|while|loop|for|in|break|continue|return|race|sync|spawn|await|import)\\b"
+          "match": "\\b(if|else|match|while|loop|for|in|break|continue|return|race|sync|rush|branch|spawn|defer|await|import)\\b"
         },
         {
           "name": "storage.type.noxl",
-          "match": "\\b(let|var|func|struct|class|component|enum|interface|signal|module|pub|mut|map)\\b"
+          "match": "\\b(let|var|func|struct|class|component|enum|interface|signal|operator|module|pub|mut|map|weak)\\b"
         },
         {
           "name": "constant.language.noxl",
-          "match": "\\b(true|false|self)\\b"
+          "match": "\\b(true|false|none|self)\\b"
         }
       ]
     },
     "types": {
       "name": "support.type.noxl",
-      "match": "\\b(int|float|bool|string|void|List|Map)\\b"
+      "match": "\\b(int|float|bool|string|void|List|Map|Weak)\\b"
     },
     "numbers": {
       "name": "constant.numeric.noxl",
@@ -87,7 +95,7 @@
     },
     "operators": {
       "name": "keyword.operator.noxl",
-      "match": "->|=>|\\.\\.|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|[+\\-*/%<>=!?]"
+      "match": "->|=>|\\?\\?|\\?\\.|\\.\\.|==|!=|<=|>=|&&|\\|\\||\\+=|-=|\\*=|/=|[+\\-*/%<>=!?]"
     }
   }
 }

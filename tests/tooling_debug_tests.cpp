@@ -290,11 +290,12 @@ TEST_CASE("LSP provides type-aware dot/enum completions, find references, and cr
         "    let title = \"Knight\"\n"         // line 14
         "    let scores: [int] = [1, 2]\n"     // line 15
         "    let b = compute_bonus(5)\n"       // line 16
-        "    hero.\n"                          // line 17 (col 9)
-        "    title.\n"                         // line 18 (col 10)
-        "    scores.\n"                        // line 19 (col 11)
-        "    Damage::\n"                       // line 20 (col 12)
-        "}\n";                                 // line 21
+        "    hero.heal(5)\n"                   // line 17 (col 10 = `heal`)
+        "    hero.\n"                          // line 18 (col 9)
+        "    title.\n"                         // line 19 (col 10)
+        "    scores.\n"                        // line 20 (col 11)
+        "    Damage::\n"                       // line 21 (col 12)
+        "}\n";                                 // line 22
     {
         std::ofstream f(main_path, std::ios::binary);
         f << main_code;
@@ -311,22 +312,22 @@ TEST_CASE("LSP provides type-aware dot/enum completions, find references, and cr
     ));
     // 1. `hero.` -> should suggest `hp`, `heal`, `on_healed`
     input += frame_msg(std::format(
-        R"({{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":17,"character":9}}}}}})",
+        R"({{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":18,"character":9}}}}}})",
         main_uri
     ));
     // 2. `title.` -> should suggest string methods like `to_upper`, `trim`
     input += frame_msg(std::format(
-        R"({{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":18,"character":10}}}}}})",
+        R"({{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":19,"character":10}}}}}})",
         main_uri
     ));
     // 3. `scores.` -> should suggest list methods like `push`, `remove_at`
     input += frame_msg(std::format(
-        R"({{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":19,"character":11}}}}}})",
+        R"({{"jsonrpc":"2.0","id":4,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":20,"character":11}}}}}})",
         main_uri
     ));
     // 4. `Damage::` -> should suggest `Blocked`, `Crit`
     input += frame_msg(std::format(
-        R"({{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":20,"character":12}}}}}})",
+        R"({{"jsonrpc":"2.0","id":5,"method":"textDocument/completion","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":21,"character":12}}}}}})",
         main_uri
     ));
     // 5. References for `compute_bonus` (line 16, char 14) -> must span BOTH main_game.noxl AND shared_math.noxl!
@@ -339,7 +340,12 @@ TEST_CASE("LSP provides type-aware dot/enum completions, find references, and cr
         R"({{"jsonrpc":"2.0","id":7,"method":"textDocument/rename","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":16,"character":14}},"newName":"calc_bonus"}}}})",
         main_uri
     ));
-    input += frame_msg(R"({"jsonrpc":"2.0","id":8,"method":"shutdown","params":null})");
+    // 7. Go-to-Definition on `hero.heal(5)` (line 17, char 10) -> must jump to `func heal` on line 8!
+    input += frame_msg(std::format(
+        R"({{"jsonrpc":"2.0","id":8,"method":"textDocument/definition","params":{{"textDocument":{{"uri":"{}"}},"position":{{"line":17,"character":10}}}}}})",
+        main_uri
+    ));
+    input += frame_msg(R"({"jsonrpc":"2.0","id":9,"method":"shutdown","params":null})");
     input += frame_msg(R"({"jsonrpc":"2.0","method":"exit","params":null})");
 
     std::istringstream in(input);
@@ -391,4 +397,10 @@ TEST_CASE("LSP provides type-aware dot/enum completions, find references, and cr
     CHECK(ren_resp.find(main_uri) != std::string::npos);
     CHECK(ren_resp.find(lib_uri) != std::string::npos);
     CHECK(ren_resp.find("\"newText\":\"calc_bonus\"") != std::string::npos);
+
+    // Verify response id=8 (method Go-to-Definition on `hero.heal(5)`) jumps to `func heal` on 0-based line 8!
+    const std::size_t r9 = resp.find("\"id\":9");
+    const std::string def_resp = resp.substr(r8, r9 - r8);
+    CHECK(def_resp.find(main_uri) != std::string::npos);
+    CHECK(def_resp.find("\"line\":8") != std::string::npos);
 }

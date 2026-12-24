@@ -12,6 +12,11 @@
 #include <string>
 #include <string_view>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 namespace {
 
 std::expected<std::string, std::string> read_file(const std::string& path) {
@@ -591,10 +596,18 @@ int main(int argc, char* argv[]) {
     }
     if (cmd == "repl") return run_repl();
     if (cmd == "lsp") {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
         nox::LspServer server(std::cin, std::cout);
         return server.run();
     }
     if (cmd == "dap") {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
         nox::DapServer server(std::cin, std::cout);
         return server.run();
     }

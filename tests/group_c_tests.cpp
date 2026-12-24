@@ -129,7 +129,7 @@ std::string lsp_frame(const std::string& json) {
 
 } // namespace
 
-TEST_CASE("C1: Formatter normalizes indentation, preserves comments, and is idempotent", "[group_c][fmt]") {
+TEST_CASE("C1: Formatter enforces Allman braces ({ on next line), preserves comments, and is idempotent", "[group_c][fmt]") {
     const std::string messy =
         "// Header comment\n"
         "func greet(name: string) {\n"
@@ -137,15 +137,17 @@ TEST_CASE("C1: Formatter normalizes indentation, preserves comments, and is idem
         "let msg = \"hello {name}\"\n"
         "        if true {\n"
         "print(msg)\n"
+        "  } else {\n"
+        "print(\"nope\")\n"
         "  }\n"
         "\n\n\n"
         "}\n";
 
     const std::string formatted = nox::format_source(messy);
-    CHECK(formatted.find("// Header comment\n") != std::string::npos);
+    CHECK(formatted.find("// Header comment\nfunc greet(name: string)\n{\n") != std::string::npos);
     CHECK(formatted.find("    // Inner comment\n") != std::string::npos);
     CHECK(formatted.find("    let msg = \"hello {name}\"\n") != std::string::npos);
-    CHECK(formatted.find("        print(msg)\n") != std::string::npos);
+    CHECK(formatted.find("    if true\n    {\n        print(msg)\n    }\n    else\n    {\n        print(\"nope\")\n    }\n") != std::string::npos);
     CHECK(formatted.find("\n\n\n") == std::string::npos);
     CHECK(nox::format_source(formatted) == formatted);
 }

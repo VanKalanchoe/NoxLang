@@ -167,6 +167,7 @@ std::string word_at_position(const SourceFile& src, std::size_t zero_line, std::
 
 struct SymbolEntry {
     std::string name;
+    std::string owner_type; // empty for top-level symbols; class/struct/component/interface name for members
     std::string signature;
     std::vector<std::string> params;
     std::string uri;
@@ -220,7 +221,7 @@ void collect_symbols_from_program(
         const auto s = src.locate(stmt->span.start);
         const auto e = src.locate(stmt->span.end());
         if (const auto* f = std::get_if<FuncDeclStmt>(&stmt->node)) {
-            out.push_back({f->name, format_func_sig(*f), format_func_params(*f), uri, s, e});
+            out.push_back({f->name, {}, format_func_sig(*f), format_func_params(*f), uri, s, e});
         } else if (const auto* t = std::get_if<TypeDeclStmt>(&stmt->node)) {
             const char* kw = (t->kind == TypeDeclKind::Struct) ? "struct"
                            : (t->kind == TypeDeclKind::Component) ? "component" : "class";
@@ -232,15 +233,44 @@ void collect_symbols_from_program(
                     sig += t->interfaces[i];
                 }
             }
-            out.push_back({t->name, std::move(sig), {}, uri, s, e});
+            out.push_back({t->name, {}, std::move(sig), {}, uri, s, e});
+            for (const auto& m : t->methods) {
+                if (m.name.starts_with("__op_")) continue;
+                const auto ms = (m.span.length > 0 || m.span.start > 0) ? src.locate(m.span.start) : s;
+                const auto me = (m.span.length > 0 || m.span.start > 0) ? src.locate(m.span.end()) : e;
+                out.push_back({m.name, t->name, std::format("({}) {}", t->name, format_func_sig(m)), format_func_params(m), uri, ms, me});
+            }
+            for (const auto& fld : t->fields) {
+                const auto fs = (fld.span.length > 0 || fld.span.start > 0) ? src.locate(fld.span.start) : s;
+                const auto fe = (fld.span.length > 0 || fld.span.start > 0) ? src.locate(fld.span.end()) : e;
+                out.push_back({fld.name, t->name, std::format("{} {}.{}: {}", fld.is_mutable ? "var" : "let", t->name, fld.name, fld.type.name), {}, uri, fs, fe});
+            }
+            for (const auto& sdecl : t->signals) {
+                const auto ss = (sdecl.span.length > 0 || sdecl.span.start > 0) ? src.locate(sdecl.span.start) : s;
+                const auto se = (sdecl.span.length > 0 || sdecl.span.start > 0) ? src.locate(sdecl.span.end()) : e;
+                out.push_back({sdecl.name, t->name, std::format("signal {}.{}", t->name, sdecl.name), {}, uri, ss, se});
+            }
         } else if (const auto* iface = std::get_if<InterfaceDeclStmt>(&stmt->node)) {
-            out.push_back({iface->name, std::format("interface {}", iface->name), {}, uri, s, e});
+            out.push_back({iface->name, {}, std::format("interface {}", iface->name), {}, uri, s, e});
+            for (const auto& m : iface->methods) {
+                const auto ms = (m.span.length > 0 || m.span.start > 0) ? src.locate(m.span.start) : s;
+                const auto me = (m.span.length > 0 || m.span.start > 0) ? src.locate(m.span.end()) : e;
+                std::string msig = std::format("({}) func {}(", iface->name, m.name);
+                for (std::size_t i = 0; i < m.params.size(); ++i) {
+                    if (i > 0) msig += ", ";
+                    msig += m.params[i].name;
+                    if (m.params[i].type) msig += ": " + m.params[i].type->name;
+                }
+                msig += ")";
+                if (m.return_type) msig += " -> " + m.return_type->name;
+                out.push_back({m.name, iface->name, std::move(msig), {}, uri, ms, me});
+            }
         } else if (const auto* en = std::get_if<EnumDeclStmt>(&stmt->node)) {
-            out.push_back({en->name, std::format("enum {}", en->name), {}, uri, s, e});
+            out.push_back({en->name, {}, std::format("enum {}", en->name), {}, uri, s, e});
         } else if (const auto* v = std::get_if<VarDeclStmt>(&stmt->node)) {
             std::string sig = std::format("{} {}", v->is_mutable ? "var" : "let", v->name);
             if (v->type) sig += ": " + v->type->name;
-            out.push_back({v->name, std::move(sig), {}, uri, s, e});
+            out.push_back({v->name, {}, std::move(sig), {}, uri, s, e});
         }
     }
 }
@@ -525,6 +555,96 @@ std::string LspServer::build_document_symbols_json(const std::string& uri) {
     return out;
 }
 
+/// Extracts `receiver` when the cursor is on `member` in `receiver.member` (or `receiver?.member`).
+std::string receiver_before_word(const SourceFile& src, std::size_t zero_line, std::size_t zero_col) {
+    const std::string_view line = src.line_text(zero_line + 1);
+    if (line.empty()) return {};
+    auto is_word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_';
+    };
+    std::size_t col = std::min(zero_col, line.size() - 1);
+    if (!is_word(line[col]) && col > 0 && is_word(line[col - 1])) --col;
+    if (!is_word(line[col])) return {};
+    std::size_t start = col;
+    while (start > 0 && is_word(line[start - 1])) --start;
+    if (start == 0 || line[start - 1] != '.') return {};
+    std::size_t rend = start - 1;
+    if (rend > 0 && line[rend - 1] == '?') --rend;
+    while (rend > 0 && line[rend - 1] == ' ') --rend;
+    std::size_t rstart = rend;
+    while (rstart > 0 && is_word(line[rstart - 1])) --rstart;
+    return std::string(line.substr(rstart, rend - rstart));
+}
+
+std::unordered_map<std::string, std::string> collect_visible_var_types(
+    const AnalyzedDoc& doc,
+    std::size_t zero_line
+) {
+    std::unordered_map<std::string, std::string> var_types;
+    const std::size_t target_one_line = zero_line + 1;
+    for (const auto& stmt : doc.merged_program.statements) {
+        if (const auto* v = std::get_if<VarDeclStmt>(&stmt->node)) {
+            if (v->type) var_types[v->name] = type_expr_base_name(*v->type);
+            else if (v->initializer) {
+                if (std::string t = infer_expr_type_name(*v->initializer, var_types); !t.empty()) {
+                    var_types[v->name] = std::move(t);
+                }
+            }
+        } else if (const auto* f = std::get_if<FuncDeclStmt>(&stmt->node)) {
+            const auto s_loc = doc.main_source->locate(stmt->span.start);
+            const auto e_loc = doc.main_source->locate(stmt->span.end());
+            if (target_one_line >= s_loc.line && target_one_line <= e_loc.line + 1) {
+                for (const auto& p : f->params) {
+                    if (p.type) var_types[p.name] = type_expr_base_name(*p.type);
+                }
+                collect_block_var_types(f->body, var_types);
+            }
+        } else if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node)) {
+            const auto s_loc = doc.main_source->locate(stmt->span.start);
+            const auto e_loc = doc.main_source->locate(stmt->span.end());
+            if (target_one_line >= s_loc.line && target_one_line <= e_loc.line + 1) {
+                var_types["self"] = td->name;
+                for (const auto& m : td->methods) {
+                    for (const auto& p : m.params) {
+                        if (p.type) var_types[p.name] = type_expr_base_name(*p.type);
+                    }
+                    collect_block_var_types(m.body, var_types);
+                }
+            }
+        }
+    }
+    return var_types;
+}
+
+const SymbolEntry* resolve_symbol_at(
+    const AnalyzedDoc& doc,
+    std::size_t line,
+    std::size_t character,
+    const std::string& word
+) {
+    const std::string recv = receiver_before_word(*doc.main_source, line, character);
+    if (!recv.empty()) {
+        const auto var_types = collect_visible_var_types(doc, line);
+        if (auto vit = var_types.find(recv); vit != var_types.end()) {
+            for (const auto& sym : doc.symbols) {
+                if (sym.name == word && sym.owner_type == vit->second) return &sym;
+            }
+        }
+        // Fallback: any member with that name
+        for (const auto& sym : doc.symbols) {
+            if (sym.name == word && !sym.owner_type.empty()) return &sym;
+        }
+    }
+    // Prefer top-level symbols when not after `.`
+    for (const auto& sym : doc.symbols) {
+        if (sym.name == word && sym.owner_type.empty()) return &sym;
+    }
+    for (const auto& sym : doc.symbols) {
+        if (sym.name == word) return &sym;
+    }
+    return nullptr;
+}
+
 std::string LspServer::build_hover_json(const std::string& uri, std::size_t line, std::size_t character) {
     auto it = documents_.find(uri);
     if (it == documents_.end()) return "null";
@@ -533,11 +653,9 @@ std::string LspServer::build_hover_json(const std::string& uri, std::size_t line
     const std::string word = word_at_position(*doc.main_source, line, character);
     if (word.empty()) return "null";
 
-    for (const auto& sym : doc.symbols) {
-        if (sym.name == word) {
-            const std::string md = std::format("```noxl\n{}\n```", sym.signature);
-            return std::format("{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}", json_escape(md));
-        }
+    if (const SymbolEntry* sym = resolve_symbol_at(doc, line, character, word)) {
+        const std::string md = std::format("```noxl\n{}\n```", sym->signature);
+        return std::format("{{\"contents\":{{\"kind\":\"markdown\",\"value\":{}}}}}", json_escape(md));
     }
 
     // Built-in hover documentation
@@ -559,17 +677,15 @@ std::string LspServer::build_definition_json(const std::string& uri, std::size_t
     const std::string word = word_at_position(*doc.main_source, line, character);
     if (word.empty()) return "null";
 
-    for (const auto& sym : doc.symbols) {
-        if (sym.name == word) {
-            return std::format(
-                "{{\"uri\":{},\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
-                json_escape(sym.uri),
-                sym.start.line > 0 ? sym.start.line - 1 : 0,
-                sym.start.column > 0 ? sym.start.column - 1 : 0,
-                sym.end.line > 0 ? sym.end.line - 1 : 0,
-                sym.end.column > 0 ? sym.end.column - 1 : 0
-            );
-        }
+    if (const SymbolEntry* sym = resolve_symbol_at(doc, line, character, word)) {
+        return std::format(
+            "{{\"uri\":{},\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}}}",
+            json_escape(sym->uri),
+            sym->start.line > 0 ? sym->start.line - 1 : 0,
+            sym->start.column > 0 ? sym->start.column - 1 : 0,
+            sym->end.line > 0 ? sym->end.line - 1 : 0,
+            sym->end.column > 0 ? sym->end.column - 1 : 0
+        );
     }
     return "null";
 }
@@ -1154,6 +1270,10 @@ void LspServer::handle_message(const std::string& json) {
         const auto uri = extract_json_string(json, "uri").value_or("");
         const auto line = extract_json_uint(json, "line");
         const auto ch = extract_json_uint(json, "character");
+        // Optional live buffer snapshot sent by VS Code so completions see current keystrokes before debounced diagnostics fire
+        if (auto live_text = extract_json_string(json, "text")) {
+            documents_[uri] = std::move(*live_text);
+        }
         send_message(std::format("{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}", *id, build_completions_json(uri, line, ch)));
         return;
     }

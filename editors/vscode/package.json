@@ -1,18 +1,22 @@
 {
   "name": "noxlang",
   "displayName": "NoxLang",
-  "description": "Syntax highlighting, live diagnostics, completions, Go to Definition (LSP), and step-debugging (DAP) for NoxLang (.noxl).",
+  "description": "Syntax highlighting, Allman auto-formatting, live diagnostics, type-aware completions, Go to Definition, Find References, Rename (LSP), and zero-config F5 step-debugging (DAP) for NoxLang (.noxl).",
   "version": "0.2.0",
   "publisher": "noxiouse",
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Formatters",
+    "Debuggers"
   ],
   "activationEvents": [
     "onLanguage:noxl",
-    "onDebug:noxlang"
+    "onDebug:noxlang",
+    "onDebugInitialConfigurations",
+    "onDebugResolve:noxlang"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -34,6 +38,41 @@
         "language": "noxl",
         "scopeName": "source.noxl",
         "path": "./syntaxes/noxl.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "noxlang.debugCurrentFile",
+        "title": "NoxLang: Debug Current .noxl File",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "noxlang.debugCurrentFileStopOnEntry",
+        "title": "NoxLang: Step Into Current .noxl File (Pause on First Line)"
+      },
+      {
+        "command": "noxlang.runCurrentFile",
+        "title": "NoxLang: Run Current .noxl File",
+        "icon": "$(play)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "when": "editorLangId == noxl",
+          "command": "noxlang.runCurrentFile",
+          "group": "navigation@1"
+        },
+        {
+          "when": "editorLangId == noxl",
+          "command": "noxlang.debugCurrentFile",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "breakpoints": [
+      {
+        "language": "noxl"
       }
     ],
     "debuggers": [
@@ -66,19 +105,29 @@
           {
             "type": "noxlang",
             "request": "launch",
-            "name": "Debug NoxLang File",
+            "name": "Debug Current .noxl File",
             "program": "${file}"
           }
         ]
       }
     ],
+    "configurationDefaults": {
+      "[noxl]": {
+        "editor.formatOnType": true,
+        "editor.formatOnSave": true,
+        "editor.autoIndent": "full",
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true,
+        "editor.defaultFormatter": "noxiouse.noxlang"
+      }
+    },
     "configuration": {
       "title": "NoxLang",
       "properties": {
         "noxlang.executablePath": {
           "type": "string",
           "default": "noxlang",
-          "description": "Path to the `noxlang` CLI executable used to run `noxlang lsp`."
+          "description": "Path to the `noxlang` CLI executable used to run `noxlang lsp` and `noxlang dap`."
         }
       }
     }
