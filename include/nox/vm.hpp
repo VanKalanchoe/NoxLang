@@ -125,6 +125,35 @@ public:
         DiagnosticEngine* diagnostics = nullptr
     );
 
+    /// Engine embedding API: inspect loaded module, instantiate & pin ECS script components, and invoke methods directly from C++.
+    [[nodiscard]] const CompiledModule& module() const noexcept { return module_; }
+    [[nodiscard]] bool has_type(const std::string& type_name) const noexcept;
+    [[nodiscard]] bool has_method(const std::string& type_name, const std::string& method_name) const noexcept;
+    [[nodiscard]] const CompiledFunction* find_method(
+        const std::string& type_name,
+        const std::string& method_name
+    ) const noexcept;
+    [[nodiscard]] std::expected<ObjInstance*, std::string> create_instance(
+        const std::string& type_name,
+        const SourceFile* source = nullptr,
+        DiagnosticEngine* diagnostics = nullptr
+    );
+    void pin_instance(ObjInstance* instance);
+    void unpin_instance(ObjInstance* instance);
+    [[nodiscard]] std::expected<VMValue, std::string> call_method(
+        ObjInstance* instance,
+        const std::string& method_name,
+        const std::vector<VMValue>& args = {},
+        const SourceFile* source = nullptr,
+        DiagnosticEngine* diagnostics = nullptr
+    );
+    /// Zero-allocation hot-path method invocation using a cached `CompiledFunction*` and persistent call fiber.
+    [[nodiscard]] std::expected<VMValue, std::string> call_method_fast(
+        ObjInstance* instance,
+        const CompiledFunction* fn,
+        std::span<const VMValue> args = {}
+    );
+
     /// Advance simulated time by `dt` seconds and step all ready/suspended `<suspends>` fibers (`sleep`, `await`, `race`, `sync`).
     /// Returns the number of fibers still active (0 when all coroutines have completed).
     [[nodiscard]] std::expected<std::size_t, std::string> tick(
@@ -310,12 +339,14 @@ private:
     bool has_module_ = false;
 
     std::vector<std::unique_ptr<Fiber>> fibers_;
+    Fiber call_fiber_;
     std::uint64_t next_fiber_id_ = 1;
     std::unordered_map<std::string, VMValue> globals_;
     std::unordered_map<std::string, HostCallback> host_functions_;
     std::unordered_map<std::string, HostTypeBinding> host_types_;
     std::vector<SignalSubscription> signal_listeners_;
     std::vector<ScriptSignalSubscription> script_signal_listeners_;
+    std::vector<ObjInstance*> pinned_instances_;
 
     std::uint64_t instruction_limit_ = 0;
     std::uint64_t instructions_executed_ = 0;

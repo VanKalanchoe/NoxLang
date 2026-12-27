@@ -12,7 +12,7 @@ namespace {
 constexpr std::size_t kMaxCallFrames = 512;
 } // namespace
 
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #define NOX_USE_COMPUTED_GOTO 1
@@ -416,6 +416,7 @@ VM::StepOutcome VM::step_fiber_impl(Fiber& fiber, std::size_t target_frame_depth
     NOX_DISPATCH();
 #else
     for (;;) {
+    vm_dispatch_next:
         if constexpr (Checked) {
             ++instructions_executed_;
             if (instruction_limit_ > 0 && instructions_executed_ > instruction_limit_) [[unlikely]] {
@@ -431,7 +432,7 @@ VM::StepOutcome VM::step_fiber_impl(Fiber& fiber, std::size_t target_frame_depth
             op_ip = static_cast<std::size_t>(pc - code);
         }
         switch (static_cast<OpCode>(*pc++)) {
-#define NOX_DISPATCH() break
+#define NOX_DISPATCH() goto vm_dispatch_next
 #define NOX_OP(name) case OpCode::name:
 #endif
 
@@ -784,12 +785,54 @@ VM::StepOutcome VM::step_fiber_impl(Fiber& fiber, std::size_t target_frame_depth
         const std::uint8_t argc = *pc++;
         InlineCacheEntry& entry = ic[op_ip];
 
+        // Ultra-fast inline-cached C++ Host Function Bridge (zero hash lookup, zero vector alloc!)
+        if (entry.slot == 2) [[likely]] {
+            const auto* host_fn = static_cast<const HostCallback*>(entry.ptr);
+            if (argc <= 8) [[likely]] {
+                VMValue fast_args[8];
+                VMValue* arg_base = sp - argc;
+                for (std::uint8_t i = 0; i < argc; ++i) fast_args[i] = arg_base[i];
+                sp = arg_base;
+                *sp++ = (*host_fn)(*this, std::span<const VMValue>(fast_args, argc));
+                NOX_DISPATCH();
+            }
+            std::vector<VMValue> args(sp - argc, sp);
+            sp -= argc;
+            frame->ip = static_cast<std::size_t>(pc - code);
+            sync_live_stack();
+            VMValue res = (*host_fn)(*this, args);
+            restore_workspace();
+            *sp++ = res;
+            maybe_gc();
+            NOX_DISPATCH();
+        }
+
         const CompiledFunction* callee = static_cast<const CompiledFunction*>(entry.ptr);
         if (!callee && entry.slot == 0) [[unlikely]] {
             const std::string& fn_name = std::get<std::string>(chunk->constants[name_idx]);
             if (auto it = module_.functions.find(fn_name); it != module_.functions.end()) {
                 callee = &it->second;
                 entry.ptr = callee;
+            } else if (auto hit = host_functions_.find(fn_name); hit != host_functions_.end()) {
+                entry.ptr = &hit->second;
+                entry.slot = 2;
+                if (argc <= 8) [[likely]] {
+                    VMValue fast_args[8];
+                    VMValue* arg_base = sp - argc;
+                    for (std::uint8_t i = 0; i < argc; ++i) fast_args[i] = arg_base[i];
+                    sp = arg_base;
+                    *sp++ = hit->second(*this, std::span<const VMValue>(fast_args, argc));
+                    NOX_DISPATCH();
+                }
+                std::vector<VMValue> args(sp - argc, sp);
+                sp -= argc;
+                frame->ip = static_cast<std::size_t>(pc - code);
+                sync_live_stack();
+                VMValue res = hit->second(*this, args);
+                restore_workspace();
+                *sp++ = res;
+                maybe_gc();
+                NOX_DISPATCH();
             } else {
                 entry.slot = 1;
             }

@@ -287,26 +287,24 @@ void VM::load(CompiledModule module) {
     globals_.clear();
     signal_listeners_.clear();
     script_signal_listeners_.clear();
+    pinned_instances_.clear();
     instructions_executed_ = 0;
 }
 
 void VM::mark_roots() {
-    for (const auto& fiber : fibers_) {
-        if (fiber->state == FiberState::Completed || fiber->state == FiberState::Cancelled) {
-            continue;
-        }
-        for (const auto& val : fiber->stack) {
+    auto mark_fiber = [&](const Fiber& fiber) {
+        for (const auto& val : fiber.stack) {
             heap_.mark_value(val);
         }
-        if (fiber->wait_signal_obj) {
-            heap_.mark_object(fiber->wait_signal_obj);
+        if (fiber.wait_signal_obj) {
+            heap_.mark_object(fiber.wait_signal_obj);
         }
-        for (const auto& d : fiber->defers) {
+        for (const auto& d : fiber.defers) {
             for (const auto& arg : d.args) {
                 heap_.mark_value(arg);
             }
         }
-        for (const auto& u : fiber->undo_log) {
+        for (const auto& u : fiber.undo_log) {
             if (u.target) heap_.mark_object(u.target);
             heap_.mark_value(u.key);
             heap_.mark_value(u.old_val);
@@ -316,7 +314,16 @@ void VM::mark_roots() {
                 heap_.mark_value(mv);
             }
         }
-        heap_.mark_value(fiber->result);
+        heap_.mark_value(fiber.result);
+    };
+    if (!call_fiber_.frames.empty()) {
+        mark_fiber(call_fiber_);
+    }
+    for (const auto& fiber : fibers_) {
+        if (fiber->state == FiberState::Completed || fiber->state == FiberState::Cancelled) {
+            continue;
+        }
+        mark_fiber(*fiber);
     }
     for (const auto& [_, val] : globals_) {
         heap_.mark_value(val);
@@ -324,6 +331,9 @@ void VM::mark_roots() {
     for (const auto& sub : script_signal_listeners_) {
         if (sub.instance) heap_.mark_object(sub.instance);
         if (sub.handler) heap_.mark_object(sub.handler);
+    }
+    for (ObjInstance* inst : pinned_instances_) {
+        if (inst) heap_.mark_object(inst);
     }
 }
 
@@ -1758,6 +1768,187 @@ std::optional<VMValue> VM::parse_json_into_type(Fiber& fiber, std::string_view j
     r.ws();
     if (r.pos != r.s.size()) return std::nullopt;
     return res;
+}
+
+bool VM::has_type(const std::string& type_name) const noexcept {
+    return has_module_ && module_.types.contains(type_name);
+}
+
+bool VM::has_method(const std::string& type_name, const std::string& method_name) const noexcept {
+    return find_method(type_name, method_name) != nullptr;
+}
+
+const CompiledFunction* VM::find_method(
+    const std::string& type_name,
+    const std::string& method_name
+) const noexcept {
+    if (!has_module_) return nullptr;
+    auto tit = module_.types.find(type_name);
+    if (tit == module_.types.end()) return nullptr;
+    auto mit = tit->second.methods.find(method_name);
+    return mit != tit->second.methods.end() ? &mit->second : nullptr;
+}
+
+void VM::pin_instance(ObjInstance* instance) {
+    if (!instance) return;
+    if (std::find(pinned_instances_.begin(), pinned_instances_.end(), instance) == pinned_instances_.end()) {
+        pinned_instances_.push_back(instance);
+    }
+}
+
+void VM::unpin_instance(ObjInstance* instance) {
+    if (!instance) return;
+    pinned_instances_.erase(
+        std::remove(pinned_instances_.begin(), pinned_instances_.end(), instance),
+        pinned_instances_.end()
+    );
+}
+
+std::expected<ObjInstance*, std::string> VM::create_instance(
+    const std::string& type_name,
+    const SourceFile* source,
+    DiagnosticEngine* diagnostics
+) {
+    if (!has_module_) {
+        return std::unexpected("VM has no loaded module");
+    }
+    auto tit = module_.types.find(type_name);
+    if (tit == module_.types.end()) {
+        return std::unexpected("unknown NoxLang type: " + type_name);
+    }
+    const CompiledType& ctype = tit->second;
+    if (ctype.kind == TypeDeclKind::Struct) {
+        return std::unexpected("cannot create pinned component instance of value struct: " + type_name);
+    }
+    active_source_ = source;
+    active_diagnostics_ = diagnostics;
+    try {
+        Fiber temp;
+        VMValue val = construct_instance(temp, ctype, 0, {});
+        if (!val.is_obj() || val.as_obj()->kind != ObjKind::Instance) {
+            return std::unexpected("failed constructing instance of " + type_name);
+        }
+        auto* inst = static_cast<ObjInstance*>(val.as_obj());
+        pin_instance(inst);
+        return inst;
+    } catch (const VMRuntimeError& e) {
+        return std::unexpected(std::string(e.what()));
+    }
+}
+
+std::expected<VMValue, std::string> VM::call_method(
+    ObjInstance* instance,
+    const std::string& method_name,
+    const std::vector<VMValue>& args,
+    const SourceFile* source,
+    DiagnosticEngine* diagnostics
+) {
+    if (!has_module_ || !instance || !instance->layout) {
+        return std::unexpected("invalid instance for call_method: " + method_name);
+    }
+    auto tit = module_.types.find(instance->layout->type_name);
+    if (tit == module_.types.end()) {
+        return std::unexpected("unknown type on instance: " + instance->layout->type_name);
+    }
+    auto mit = tit->second.methods.find(method_name);
+    if (mit == tit->second.methods.end()) {
+        return std::unexpected("unknown method `" + method_name + "` on " + instance->layout->type_name);
+    }
+    const CompiledFunction& fn = mit->second;
+    active_source_ = source;
+    active_diagnostics_ = diagnostics;
+
+    try {
+        Fiber* f = create_fiber();
+        f->stack.push_back(VMValue{static_cast<ObjHeader*>(instance)}); // slot 0 = self
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            VMValue a = args[i];
+            const std::size_t pidx = i + 1;
+            if (pidx < fn.param_is_float.size() && fn.param_is_float[pidx] && a.is_int()) {
+                a = VMValue{a.as_double()};
+            }
+            f->stack.push_back(a);
+        }
+        if (fn.local_count > f->stack.size()) {
+            f->stack.resize(fn.local_count, VMValue{});
+        }
+        f->frames.push_back(CallFrame{
+            .function = &fn,
+            .ip = 0,
+            .stack_base = 0,
+            .is_transact = fn.transacts,
+        });
+
+        const std::uint64_t fid = f->id;
+        drain_scheduler();
+        VMValue ret{};
+        if (Fiber* finished = find_fiber(fid); finished && finished->state == FiberState::Completed) {
+            ret = finished->result;
+        }
+        prune_finished_fibers();
+        maybe_collect_garbage();
+        return ret;
+    } catch (const VMRuntimeError& e) {
+        return std::unexpected(std::string(e.what()));
+    }
+}
+
+std::expected<VMValue, std::string> VM::call_method_fast(
+    ObjInstance* instance,
+    const CompiledFunction* fn,
+    std::span<const VMValue> args
+) {
+    if (!has_module_ || !instance || !fn) {
+        return std::unexpected("invalid instance or function for call_method_fast");
+    }
+    try {
+        call_fiber_.frames.clear();
+        call_fiber_.fail_handlers.clear();
+        call_fiber_.defers.clear();
+        call_fiber_.undo_log.clear();
+        call_fiber_.scoped_children.clear();
+        call_fiber_.tx_depth = 0;
+        call_fiber_.state = FiberState::Ready;
+        call_fiber_.result = VMValue{};
+
+        const std::size_t need = std::max<std::size_t>(fn->local_count, args.size() + 1);
+        call_fiber_.stack.resize(need);
+        call_fiber_.stack[0] = VMValue{static_cast<ObjHeader*>(instance)};
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            VMValue a = args[i];
+            const std::size_t pidx = i + 1;
+            if (pidx < fn->param_is_float.size() && fn->param_is_float[pidx] && a.is_int()) {
+                a = VMValue{a.as_double()};
+            }
+            call_fiber_.stack[pidx] = a;
+        }
+        for (std::size_t i = args.size() + 1; i < need; ++i) {
+            call_fiber_.stack[i] = VMValue{};
+        }
+        call_fiber_.frames.push_back(CallFrame{
+            .function = fn,
+            .ip = 0,
+            .stack_base = 0,
+            .is_transact = fn->transacts,
+        });
+
+        const std::size_t fibers_before = fibers_.size();
+        (void)step_fiber(call_fiber_, 0);
+        const VMValue ret = call_fiber_.result;
+        call_fiber_.frames.clear();
+
+        if (fibers_.size() > fibers_before) [[unlikely]] {
+            drain_scheduler();
+            prune_finished_fibers();
+        }
+        if (heap_.should_collect()) [[unlikely]] {
+            (void)gc_step(128);
+        }
+        return ret;
+    } catch (const VMRuntimeError& e) {
+        call_fiber_.frames.clear();
+        return std::unexpected(std::string(e.what()));
+    }
 }
 
 } // namespace nox

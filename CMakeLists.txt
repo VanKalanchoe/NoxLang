@@ -57,6 +57,8 @@ target_include_directories(nox
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_compile_features(nox PRIVATE cxx_std_23)
+target_compile_definitions(nox PRIVATE $<$<BOOL:${MSVC}>:_CRT_SECURE_NO_WARNINGS>)
 nox_enable_warnings(nox)
 
 # ---------------------------------------------------------------------------
