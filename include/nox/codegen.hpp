@@ -18,6 +18,13 @@ namespace nox {
 ///  - `enum`              -> C++ `enum class` + pretty formatter
 ///  - `<decides>` / `?`   -> `std::optional<T>` (zero-exception failure propagation)
 ///  - `if let`            -> C++ `if (auto x = ...)`
+struct CppCodegenOptions {
+    /// When true, emits a loadable C-ABI native DLL module (`NoxAOT_*` exports) instead of `int main()`.
+    bool emit_dll_module = false;
+    /// Optional C++ host API prelude (e.g. `NoxAOTHostAPI` wrappers) injected after `nox_rt`.
+    std::string host_prelude;
+};
+
 class CppCodegen {
 public:
     /// When `source` is provided, emits `#line <n> "<file.noxl>"` directives so native
@@ -25,7 +32,8 @@ public:
     [[nodiscard]] std::expected<std::string, std::string> generate(
         const Program& program,
         DiagnosticEngine& diagnostics,
-        const SourceFile* source = nullptr
+        const SourceFile* source = nullptr,
+        const CppCodegenOptions& options = {}
     );
 };
 

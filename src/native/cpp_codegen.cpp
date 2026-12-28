@@ -41,8 +41,8 @@ std::string escape_cpp_string(std::string_view s) {
 
 class Emitter {
 public:
-    explicit Emitter(DiagnosticEngine& diag, const SourceFile* source = nullptr)
-        : diag_(diag), source_(source) {}
+    explicit Emitter(DiagnosticEngine& diag, const SourceFile* source = nullptr, const CppCodegenOptions& options = {})
+        : diag_(diag), source_(source), options_(options) {}
 
     void emit_line_directive(SourceSpan span) {
         if (!source_ || (span.start == 0 && span.length == 0)) return;
@@ -87,6 +87,10 @@ public:
         }
 
         emit_preamble();
+        if (!options_.host_prelude.empty()) {
+            out_ += options_.host_prelude;
+            out_ += "\n";
+        }
 
         // Pass 2: Enums
         for (const auto& stmt : program.statements) {
@@ -129,14 +133,6 @@ public:
             }
         }
 
-        // Pass 4.5: Out-of-line method bodies (all struct/class definitions are now complete)
-        for (const auto& stmt : program.statements) {
-            if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node)) {
-                if (!td->type_params.empty()) continue;
-                emit_type_methods(*td);
-            }
-        }
-
         // Pass 5: Forward declarations for top-level functions (static for aggressive inlining)
         bool has_nox_main = false;
         for (const auto& stmt : program.statements) {
@@ -150,13 +146,21 @@ public:
         }
         out_ += "\n";
 
-        // Pass 6: Top-level globals (variables declared outside functions)
+        // Pass 6: Top-level globals (variables declared outside functions; emitted before method & function bodies)
         for (const auto& stmt : program.statements) {
             if (const auto* vd = std::get_if<VarDeclStmt>(&stmt->node)) {
                 emit_var_decl(*vd, 0);
             }
         }
         out_ += "\n";
+
+        // Pass 6.5: Out-of-line method bodies (all types, top-level function prototypes, and globals are now visible)
+        for (const auto& stmt : program.statements) {
+            if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node)) {
+                if (!td->type_params.empty()) continue;
+                emit_type_methods(*td);
+            }
+        }
 
         // Pass 7: Function bodies
         for (const auto& stmt : program.statements) {
@@ -169,28 +173,32 @@ public:
             }
         }
 
-        // Pass 8: Native C++ entry point
-        out_ += "int main() {\n";
-        for (const auto& stmt : program.statements) {
-            if (std::holds_alternative<FuncDeclStmt>(stmt->node) ||
-                std::holds_alternative<TypeDeclStmt>(stmt->node) ||
-                std::holds_alternative<InterfaceDeclStmt>(stmt->node) ||
-                std::holds_alternative<EnumDeclStmt>(stmt->node) ||
-                std::holds_alternative<ImportStmt>(stmt->node) ||
-                std::holds_alternative<VarDeclStmt>(stmt->node)) {
-                continue;
+        // Pass 8: Native C++ entry point or loadable C-ABI DLL module
+        if (options_.emit_dll_module) {
+            emit_dll_exports(program);
+        } else {
+            out_ += "int main() {\n";
+            for (const auto& stmt : program.statements) {
+                if (std::holds_alternative<FuncDeclStmt>(stmt->node) ||
+                    std::holds_alternative<TypeDeclStmt>(stmt->node) ||
+                    std::holds_alternative<InterfaceDeclStmt>(stmt->node) ||
+                    std::holds_alternative<EnumDeclStmt>(stmt->node) ||
+                    std::holds_alternative<ImportStmt>(stmt->node) ||
+                    std::holds_alternative<VarDeclStmt>(stmt->node)) {
+                    continue;
+                }
+                emit_stmt(*stmt, 1);
             }
-            emit_stmt(*stmt, 1);
-        }
-        if (has_nox_main) {
-            if (suspends_funcs_.contains("main")) {
-                out_ += "    nox_rt::spawn_task(nox_fn_main());\n";
-            } else {
-                out_ += "    nox_fn_main();\n";
+            if (has_nox_main) {
+                if (suspends_funcs_.contains("main")) {
+                    out_ += "    nox_rt::spawn_task(nox_fn_main());\n";
+                } else {
+                    out_ += "    nox_fn_main();\n";
+                }
             }
+            out_ += "    nox_rt::g_sched.run_until_idle();\n";
+            out_ += "    return 0;\n}\n";
         }
-        out_ += "    nox_rt::g_sched.run_until_idle();\n";
-        out_ += "    return 0;\n}\n";
 
         if (diag_.has_errors()) {
             return std::unexpected("C++23 native codegen failed");
@@ -492,7 +500,7 @@ struct List {
         return *this;
     }
 
-    T& operator[](std::int64_t idx) const { return data->vec[static_cast<std::size_t>(idx)]; }
+    decltype(auto) operator[](std::int64_t idx) const { return data->vec[static_cast<std::size_t>(idx)]; }
 
     void push(T val) const {
         if (g_tx.depth > 0) [[unlikely]] {
@@ -1183,6 +1191,9 @@ inline bool nox_from_json(JsonReader& r, Map<std::string, V>& out) {
     return true;
 }
 
+template <typename K, typename V>
+inline bool nox_from_json(JsonReader&, Map<K, V>&) { return false; }
+
 template <typename T>
 inline bool parse_json_into(JsonReader& r, T& out) {
     using nox_rt::nox_from_json;
@@ -1327,6 +1338,47 @@ struct CoroScheduler {
     }
     void schedule_timer(double seconds, std::coroutine_handle<> h, std::shared_ptr<bool> alive) {
         timers.push_back(TimerEntry{now + std::max(0.0, seconds), h, std::move(alive)});
+    }
+    void tick(double dt) {
+        now += std::max(0.0, dt);
+        while (!ready.empty()) {
+            auto batch = std::move(ready);
+            ready.clear();
+            for (auto h : batch) {
+                if (h && !h.done()) h.resume();
+            }
+        }
+        std::erase_if(timers, [](const TimerEntry& t) {
+            return !t.alive || !*t.alive || !t.h || t.h.done();
+        });
+        std::vector<TimerEntry> due;
+        std::erase_if(timers, [&](TimerEntry& t) {
+            if (t.wake_time <= now + 1e-12) {
+                due.push_back(std::move(t));
+                return true;
+            }
+            return false;
+        });
+        for (auto& d : due) {
+            if (d.alive && *d.alive && d.h && !d.h.done()) d.h.resume();
+        }
+        while (!ready.empty()) {
+            auto batch = std::move(ready);
+            ready.clear();
+            for (auto h : batch) {
+                if (h && !h.done()) h.resume();
+            }
+        }
+        std::erase_if(roots, [](const RootTask& r) { return !r.h || r.h.done(); });
+    }
+    void clear() {
+        ready.clear();
+        timers.clear();
+        for (auto& r : roots) {
+            if (r.destroy_fn) r.destroy_fn();
+        }
+        roots.clear();
+        now = 0.0;
     }
     void run_until_idle() {
         while (true) {
@@ -2270,13 +2322,13 @@ inline auto join_tasks(int mode, std::vector<Task<void>> tasks, BranchScope* sco
                             m == "replace" || m == "split") {
                             const std::string str_args = args.empty() ? "_o" : ("_o, " + args);
                             return std::format(
-                                "([&](auto&& _o) -> decltype(auto) {{ if constexpr (std::is_same_v<std::decay_t<decltype(_o)>, std::string>) {{ return nox_rt::str_{}({}); }} else if constexpr (requires {{ _o->{}({}); }}) {{ return _o->{}({}); }} else {{ return _o.{}({}); }} }})({})",
-                                m, str_args, m, args, m, args, m, args, obj
+                                "([&](auto&& _o) -> decltype(auto) {{ if constexpr (std::is_same_v<std::decay_t<decltype(_o)>, std::string>) {{ return nox_rt::str_{}({}); }} else if constexpr (std::is_pointer_v<std::decay_t<decltype(_o)>> || requires {{ _o.operator->(); }}) {{ return _o->{}({}); }} else {{ return _o.{}({}); }} }})({})",
+                                m, str_args, m, args, m, args, obj
                             );
                         }
                         std::string call_str = std::format(
-                            "([&](auto&& _o) -> decltype(auto) {{ if constexpr (requires {{ _o->{}({}); }}) {{ return _o->{}({}); }} else {{ return _o.{}({}); }} }})({})",
-                            m, args, m, args, m, args, obj
+                            "([&](auto&& _o) -> decltype(auto) {{ if constexpr (std::is_pointer_v<std::decay_t<decltype(_o)>> || requires {{ _o.operator->(); }}) {{ return _o->{}({}); }} else {{ return _o.{}({}); }} }})({})",
+                            m, args, m, args, obj
                         );
                         if (in_suspends_ && suspends_methods_.contains(m)) {
                             return std::format("(co_await {})", call_str);
@@ -2530,8 +2582,123 @@ inline auto join_tasks(int mode, std::vector<Task<void>> tasks, BranchScope* sco
         );
     }
 
+    void emit_dll_exports(const Program& program) {
+        out_ += "\n// =========================================================================\n";
+        out_ += "// Noxiouse Native AOT DLL C-ABI Exports\n";
+        out_ += "// =========================================================================\n";
+        out_ += "#if defined(_WIN32)\n#define NOX_AOT_EXPORT __declspec(dllexport)\n#else\n#define NOX_AOT_EXPORT __attribute__((visibility(\"default\")))\n#endif\n\n";
+        out_ += "struct NoxAOTInstanceBase {\n";
+        out_ += "    virtual ~NoxAOTInstanceBase() = default;\n";
+        out_ += "    virtual bool implements(std::uint32_t cb) const = 0;\n";
+        out_ += "    virtual void invoke(std::uint32_t cb, float arg) = 0;\n";
+        out_ += "    virtual void invoke_physics(std::uint32_t ev, std::int64_t other) = 0;\n";
+        out_ += "};\n\n";
+
+        std::vector<const TypeDeclStmt*> comp_types;
+        for (const auto& stmt : program.statements) {
+            if (const auto* td = std::get_if<TypeDeclStmt>(&stmt->node)) {
+                if (!td->type_params.empty() || td->kind == TypeDeclKind::Struct) continue;
+                comp_types.push_back(td);
+
+                bool has_entity_id = false;
+                for (const auto& f : td->fields) {
+                    if (f.name == "entity_id") has_entity_id = true;
+                }
+                auto has_m = [&](std::string_view n) {
+                    return std::any_of(td->methods.begin(), td->methods.end(), [&](const FuncDeclStmt& m) { return m.name == n; });
+                };
+                const bool m_create = has_m("on_create");
+                const bool m_update = has_m("on_update");
+                const bool m_destroy = has_m("on_destroy");
+                const bool m_reload = has_m("on_after_reload");
+                const bool m_fixed = has_m("on_fixed_update");
+                const bool m_late = has_m("on_late_update");
+                const bool m_col2d = has_m("on_collision_enter_2d");
+                const bool m_trig2d = has_m("on_trigger_enter_2d");
+
+                out_ += std::format("struct NoxAOTWrap_{} final : NoxAOTInstanceBase {{\n", td->name);
+                out_ += std::format("    {} obj;\n", td->name);
+                out_ += std::format("    explicit NoxAOTWrap_{}(std::int64_t eid) : obj(nox_rt::make_ptr<{}_Obj>()) {{\n", td->name, td->name);
+                if (has_entity_id) {
+                    out_ += "        obj->entity_id = eid;\n";
+                } else {
+                    out_ += "        (void)eid;\n";
+                }
+                out_ += "    }\n";
+                out_ += "    bool implements(std::uint32_t cb) const override {\n";
+                out_ += "        switch (cb) {\n";
+                if (m_create)  out_ += "            case 0: return true;\n";
+                if (m_update)  out_ += "            case 1: return true;\n";
+                if (m_destroy) out_ += "            case 2: return true;\n";
+                if (m_reload)  out_ += "            case 3: return true;\n";
+                if (m_fixed)   out_ += "            case 4: return true;\n";
+                if (m_late)    out_ += "            case 5: return true;\n";
+                out_ += "            default: return false;\n";
+                out_ += "        }\n    }\n";
+                out_ += "    void invoke(std::uint32_t cb, float arg) override {\n";
+                out_ += "        (void)arg;\n";
+                out_ += "        switch (cb) {\n";
+                if (m_create)  out_ += "            case 0: obj->on_create(); break;\n";
+                if (m_update)  out_ += "            case 1: obj->on_update(static_cast<double>(arg)); break;\n";
+                if (m_destroy) out_ += "            case 2: obj->on_destroy(); break;\n";
+                if (m_reload)  out_ += "            case 3: obj->on_after_reload(); break;\n";
+                if (m_fixed)   out_ += "            case 4: obj->on_fixed_update(static_cast<double>(arg)); break;\n";
+                if (m_late)    out_ += "            case 5: obj->on_late_update(static_cast<double>(arg)); break;\n";
+                out_ += "            default: break;\n";
+                out_ += "        }\n    }\n";
+                out_ += "    void invoke_physics(std::uint32_t ev, std::int64_t other) override {\n";
+                out_ += "        (void)other;\n";
+                out_ += "        switch (ev) {\n";
+                if (m_col2d)  out_ += "            case 0: obj->on_collision_enter_2d(other); break;\n";
+                if (m_trig2d) out_ += "            case 2: obj->on_trigger_enter_2d(other); break;\n";
+                out_ += "            default: break;\n";
+                out_ += "        }\n    }\n";
+                out_ += "};\n\n";
+            }
+        }
+
+        out_ += "static std::string_view nox_aot_short_name(const char* name) {\n";
+        out_ += "    if (!name) return {};\n";
+        out_ += "    std::string_view sv(name);\n";
+        out_ += "    const auto dot = sv.rfind('.');\n";
+        out_ += "    return (dot == std::string_view::npos) ? sv : sv.substr(dot + 1);\n";
+        out_ += "}\n\n";
+
+        out_ += "extern \"C\" {\n";
+        out_ += "NOX_AOT_EXPORT std::uint32_t NoxAOT_GetAbiVersion() { return kNoxAOTAbiVersion; }\n";
+        out_ += "NOX_AOT_EXPORT void NoxAOT_Init(const NoxAOTHostAPI* host) { g_nox_host = host; }\n";
+        out_ += "NOX_AOT_EXPORT void NoxAOT_Shutdown() { nox_rt::g_sched.clear(); g_nox_host = nullptr; }\n";
+        out_ += "NOX_AOT_EXPORT bool NoxAOT_HasType(const char* name) {\n";
+        out_ += "    const auto s = nox_aot_short_name(name);\n";
+        for (const auto* td : comp_types) {
+            out_ += std::format("    if (s == \"{}\") return true;\n", td->name);
+        }
+        out_ += "    return false;\n}\n";
+        out_ += "NOX_AOT_EXPORT void* NoxAOT_CreateInstance(const char* name, std::int64_t eid) {\n";
+        out_ += "    const auto s = nox_aot_short_name(name);\n";
+        for (const auto* td : comp_types) {
+            out_ += std::format("    if (s == \"{}\") return new NoxAOTWrap_{}(eid);\n", td->name, td->name);
+        }
+        out_ += "    return nullptr;\n}\n";
+        out_ += "NOX_AOT_EXPORT void NoxAOT_DestroyInstance(void* inst) {\n";
+        out_ += "    if (!inst) return;\n";
+        out_ += "    auto* base = static_cast<NoxAOTInstanceBase*>(inst);\n";
+        out_ += "    base->invoke(2, 0.0f);\n";
+        out_ += "    delete base;\n}\n";
+        out_ += "NOX_AOT_EXPORT bool NoxAOT_Implements(void* inst, std::uint32_t cb) {\n";
+        out_ += "    return inst ? static_cast<NoxAOTInstanceBase*>(inst)->implements(cb) : false;\n}\n";
+        out_ += "NOX_AOT_EXPORT void NoxAOT_Invoke(void* inst, std::uint32_t cb, float arg) {\n";
+        out_ += "    if (inst) static_cast<NoxAOTInstanceBase*>(inst)->invoke(cb, arg);\n}\n";
+        out_ += "NOX_AOT_EXPORT void NoxAOT_InvokePhysics(void* inst, std::uint32_t ev, std::int64_t other) {\n";
+        out_ += "    if (inst) static_cast<NoxAOTInstanceBase*>(inst)->invoke_physics(ev, other);\n}\n";
+        out_ += "NOX_AOT_EXPORT void NoxAOT_TickClock(float dt) { nox_rt::g_sched.tick(static_cast<double>(dt)); }\n";
+        out_ += "NOX_AOT_EXPORT void NoxAOT_ClearClock() { nox_rt::g_sched.clear(); }\n";
+        out_ += "} // extern \"C\"\n";
+    }
+
     DiagnosticEngine& diag_;
     const SourceFile* source_ = nullptr;
+    CppCodegenOptions options_;
     std::size_t last_emitted_line_ = 0;
     std::string out_;
     std::unordered_set<std::string> struct_types_;
@@ -2555,9 +2722,10 @@ inline auto join_tasks(int mode, std::vector<Task<void>> tasks, BranchScope* sco
 std::expected<std::string, std::string> CppCodegen::generate(
     const Program& program,
     DiagnosticEngine& diagnostics,
-    const SourceFile* source
+    const SourceFile* source,
+    const CppCodegenOptions& options
 ) {
-    Emitter emitter(diagnostics, source);
+    Emitter emitter(diagnostics, source, options);
     return emitter.emit(program);
 }
 
